@@ -1,10 +1,14 @@
 #include "src/cli/serve/tp_peer_store.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -21,6 +25,10 @@ namespace {
 constexpr std::uint32_t kFileMagic = 0x31535054U;  // "TPS1"
 constexpr std::uint32_t kFileVersion = 1;
 constexpr std::string_view kFileSuffix = ".tps";
+// Recover reads the file headers on up to this many threads, each taking at
+// least this many files.
+constexpr std::size_t kRecoverThreads = 16;
+constexpr std::size_t kRecoverPerThread = 256;
 constexpr std::string_view kIndexName = "files.idx";
 /// Index records are op, private flag, file id, key count, keys, checksum.
 constexpr std::size_t kMaxIndexKeys = std::size_t{1} << 24;
@@ -250,14 +258,18 @@ bool TpPeerStore::MakeRoom() {
   ++active_;
   ++counters_.spilled;
   auto ram = entry.ram;
-  const auto header = entry;
+  auto header = entry;
   lock.unlock();
-  Write(victim, std::move(ram), header, true);
+  Write(victim, std::move(ram), std::move(header), true);
   return true;
 }
 
 void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
                         Entry header, bool drop_ram) {
+  // Only `ram` holds the bytes while they are written: a copy in the header
+  // (moved in by both callers) would keep the block allocated after Flush
+  // reports the write done.
+  header.ram.reset();
   const bool written = WriteFile(key, header, ram->bytes);
   ram.reset();
   {
@@ -390,6 +402,12 @@ void TpPeerStore::Load(std::uint64_t key, cache::ComponentId component,
                              " failed its disk check");
   }
   consume(std::span<const std::byte>(bytes).subspan(offset, length));
+}
+
+bool TpPeerStore::InRam(std::uint64_t key) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const auto found = entries_.find(key);
+  return found != entries_.end() && found->second.ram != nullptr;
 }
 
 TpPeerStore::Early& TpPeerStore::EarlyLocked(std::uint64_t key) {
@@ -543,7 +561,52 @@ void TpPeerStore::Writer() {
       header = found->second;
       ++active_;
     }
-    Write(key, std::move(ram), header, false);
+    Write(key, std::move(ram), std::move(header), false);
+  }
+}
+
+std::size_t TpPeerStore::WarmDisk(const std::filesystem::path& disk_directory,
+                                  std::stop_token stop, std::size_t threads) {
+  try {
+    std::error_code error;
+    std::vector<std::filesystem::path> paths;
+    for (const auto& item : std::filesystem::directory_iterator(
+             disk_directory / "tp2-peer", error)) {
+      if (stop.stop_requested()) {
+        return 0;
+      }
+      if (item.path().extension() == kFileSuffix) {
+        paths.push_back(item.path());
+      }
+    }
+    // The same reads Recover makes: the inode and the header block.
+    std::atomic<std::size_t> next{0};
+    std::atomic<std::size_t> read{0};
+    const auto work = [&] {
+      for (std::size_t i = next++; i < paths.size() && !stop.stop_requested();
+           i = next++) {
+        std::error_code file_error;
+        (void)std::filesystem::file_size(paths[i], file_error);
+        FileHeader header{};
+        std::ifstream in(paths[i], std::ios::binary);
+        if (in.read(reinterpret_cast<char*>(&header), sizeof(header))) {
+          ++read;
+        }
+      }
+    };
+    const std::size_t workers = std::clamp<std::size_t>(
+        (paths.size() + kRecoverPerThread - 1) / kRecoverPerThread, 1,
+        std::max<std::size_t>(threads, 1));
+    std::vector<std::jthread> pool;
+    for (std::size_t t = 1; t < workers; ++t) {
+      pool.emplace_back(work);
+    }
+    work();
+    pool.clear();
+    return read.load();
+  } catch (...) {
+    // Only a hint for the page cache: Recover reports real failures.
+    return 0;
   }
 }
 
@@ -602,46 +665,98 @@ void TpPeerStore::Recover() {
       ++referred[key];
     }
   }
-  // Then the halves those keys name; any other file is unreferenced.
+  // Then the halves those keys name; any other file is unreferenced. A full
+  // disk tier holds one file per half (a hundred thousand or more), and
+  // rank 0's first request waits for this scan, so the header reads run on
+  // several threads: on a cold page cache each one is a separate device read.
   struct Found {
     std::uint64_t key;
     Entry entry;
     std::filesystem::file_time_type time;
   };
-  std::vector<Found> found;
+  std::vector<std::filesystem::path> paths;
   std::size_t discarded = 0;
   for (const auto& item :
        std::filesystem::directory_iterator(options_.disk_directory, error)) {
-    const auto path = item.path();
+    const auto& path = item.path();
     if (path.filename() == kIndexName) {
       continue;
     }
-    const bool ours = path.extension() == kFileSuffix;
+    paths.push_back(path);
+  }
+  std::vector<std::optional<Found>> scanned(paths.size());
+  const auto scan = [&](std::size_t i) {
+    const auto& path = paths[i];
+    std::error_code file_error;
     FileHeader header{};
     bool valid = false;
-    if (ours && item.is_regular_file()) {
+    if (path.extension() == kFileSuffix &&
+        std::filesystem::is_regular_file(path, file_error)) {
       std::ifstream in(path, std::ios::binary);
       in.read(reinterpret_cast<char*>(&header), sizeof(header));
       valid = static_cast<bool>(in) && header.magic == kFileMagic &&
               header.version == kFileVersion && header.key != 0 &&
               header.rows != 0 && header.bytes % header.rows == 0 &&
-              item.file_size() == sizeof(header) + header.bytes &&
-              path.stem() == Hex(header.key) && referred.contains(header.key);
+              std::filesystem::file_size(path, file_error) ==
+                  sizeof(header) + header.bytes &&
+              !file_error && path.stem() == Hex(header.key) &&
+              referred.contains(header.key);
     }
     if (!valid) {
-      std::filesystem::remove(path, error);
-      ++discarded;
-      continue;
+      std::filesystem::remove(path, file_error);
+      return;
     }
-    found.push_back({header.key,
-                     Entry{.component = header.component,
-                           .is_private = header.is_private != 0,
-                           .rows = header.rows,
-                           .bytes = header.bytes,
-                           .on_disk = true,
-                           .released = true,
-                           .files = referred.at(header.key)},
-                     item.last_write_time()});
+    const auto time = std::filesystem::last_write_time(path, file_error);
+    scanned[i] = Found{header.key,
+                       Entry{.component = header.component,
+                             .is_private = header.is_private != 0,
+                             .rows = header.rows,
+                             .bytes = header.bytes,
+                             .on_disk = true,
+                             .released = true,
+                             .files = referred.at(header.key)},
+                       time};
+  };
+  {
+    const std::size_t workers = std::min<std::size_t>(
+        kRecoverThreads,
+        (paths.size() + kRecoverPerThread - 1) / kRecoverPerThread);
+    std::atomic<std::size_t> next{0};
+    std::mutex failure_mutex;
+    std::exception_ptr failure;
+    const auto work = [&] {
+      try {
+        for (std::size_t i = next++; i < paths.size(); i = next++) {
+          scan(i);
+        }
+      } catch (...) {
+        next = paths.size();
+        const std::lock_guard<std::mutex> lock(failure_mutex);
+        if (!failure) {
+          failure = std::current_exception();
+        }
+      }
+    };
+    std::vector<std::thread> threads;
+    for (std::size_t t = 1; t < workers; ++t) {
+      threads.emplace_back(work);
+    }
+    work();
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
+  }
+  std::vector<Found> found;
+  found.reserve(paths.size());
+  for (auto& item : scanned) {
+    if (item) {
+      found.push_back(std::move(*item));
+    } else {
+      ++discarded;
+    }
   }
   std::ranges::sort(found, {}, &Found::time);
   for (auto& item : found) {

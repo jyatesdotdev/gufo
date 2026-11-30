@@ -14,6 +14,7 @@
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -203,8 +204,9 @@ void TestMirror() {
     Settle(store);
     Require(store.Snapshot().disk_entries == 1 && pool.Free() == 2,
             "a published half is written and keeps its RAM copy while held");
+    Require(store.InRam(21), "a held half has a RAM copy");
     store.Release(21);
-    Require(pool.Free() == 3 && Loads(store, 21, 1, 7),
+    Require(pool.Free() == 3 && !store.InRam(21) && Loads(store, 21, 1, 7),
             "a release frees the RAM copy; the half loads from disk");
     store.Release(22);
     Require(pool.Free() == 4 && !Loads(store, 22, 0, 4),
@@ -341,6 +343,90 @@ void TestPressure() {
   }
 }
 
+void TestRecoverMany() {
+  // Enough halves that the restart scans them on several threads, plus a
+  // corrupt half and a stray file, which the scan removes.
+  constexpr std::uint64_t kHalves = 1200;
+  const auto root = TemporaryRoot("many");
+  const TpPeerStoreOptions options{.disk_directory = root};
+  {
+    Pool pool(kHalves, 64);
+    TpPeerStore store(pool.Allocator(), options);
+    std::vector<std::uint64_t> keys;
+    for (std::uint64_t key = 1; key <= kHalves; ++key) {
+      Stash(store, key, 4);
+      keys.push_back(key);
+    }
+    Publish(store, 7, keys);
+    Settle(store);
+    for (const auto key : keys) {
+      store.Release(key);
+    }
+    Require(store.Snapshot().disk_entries == kHalves && Halves(root) == kHalves,
+            "every published half is on disk");
+  }
+  std::ofstream(root / "tp2-peer" / "ffffffffffff0001.tps") << "torn";
+  std::ofstream(root / "tp2-peer" / "stray.tmp") << "stray";
+  {
+    Pool pool(4, 64);
+    TpPeerStore store(pool.Allocator(), options);
+    Require(store.Snapshot().disk_entries == kHalves &&
+                Halves(root) == kHalves &&
+                !std::filesystem::exists(root / "tp2-peer" / "stray.tmp"),
+            "a restart recovers every half and removes the others");
+    bool all = true;
+    for (std::uint64_t key = 1; key <= kHalves && all; ++key) {
+      all = Loads(store, key, 1, 4);
+    }
+    Require(all, "every recovered half loads");
+  }
+  std::filesystem::remove_all(root);
+}
+
+void TestWarmDisk() {
+  // Rank 1 reads the stored halves' headers during its model load; it only
+  // reads, so the store opened afterwards recovers exactly as without it.
+  constexpr std::uint64_t kHalves = 600;
+  const auto root = TemporaryRoot("warm");
+  const TpPeerStoreOptions options{.disk_directory = root};
+  Require(TpPeerStore::WarmDisk(root, {}) == 0,
+          "warming a missing directory reads nothing");
+  {
+    Pool pool(kHalves, 64);
+    TpPeerStore store(pool.Allocator(), options);
+    std::vector<std::uint64_t> keys;
+    for (std::uint64_t key = 1; key <= kHalves; ++key) {
+      Stash(store, key, 4);
+      keys.push_back(key);
+    }
+    Publish(store, 7, keys);
+    Settle(store);
+    for (const auto key : keys) {
+      store.Release(key);
+    }
+  }
+  std::ofstream(root / "tp2-peer" / "ffffffffffff0001.tps") << "torn";
+  std::stop_source stopped;
+  stopped.request_stop();
+  Require(TpPeerStore::WarmDisk(root, stopped.get_token()) == 0,
+          "a stopped warm-up reads nothing");
+  Require(TpPeerStore::WarmDisk(root, {}, 4) == kHalves,
+          "the warm-up reads every whole header, not the torn file");
+  Require(Halves(root) == kHalves + 1, "the warm-up removes nothing");
+  {
+    Pool pool(4, 64);
+    TpPeerStore store(pool.Allocator(), options);
+    Require(store.Snapshot().disk_entries == kHalves && Halves(root) == kHalves,
+            "a store opened after the warm-up recovers every half");
+    bool all = true;
+    for (std::uint64_t key = 1; key <= kHalves && all; ++key) {
+      all = Loads(store, key, 1, 4);
+    }
+    Require(all, "every half loads after the warm-up");
+  }
+  std::filesystem::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +436,8 @@ int main() {
   TestEarlyNotices();
   TestCorruptEntry();
   TestPressure();
+  TestRecoverMany();
+  TestWarmDisk();
   std::cout << "PASS: TP peer store keeps rank 1's checkpoint halves\n";
   return 0;
 }
