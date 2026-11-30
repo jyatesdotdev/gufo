@@ -3957,6 +3957,7 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
                              const float* x, float* out, std::uint32_t n_tokens,
                              std::string* error_msg) const {
   const Config& c = config();
+  const std::uint32_t used = c.num_experts_used;
   const bool last_only = routing.last_only;
   // The shared expert (gated by the last router row) does not depend on
   // routing. Queue its GEMMs after the count download, then prepare the
