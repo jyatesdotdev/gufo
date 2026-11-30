@@ -1107,6 +1107,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
         *error = "Error creating TP2 RDMA communicator: " + tp_error;
       return nullptr;
     }
+    server::Logger::Info("tp", "event=rdma_ready " + communicator->Describe());
 #else
     if (error)
       *error = "this build has no TP2 RDMA support";
