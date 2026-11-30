@@ -203,7 +203,10 @@ bool DefaultStages::WaitCounts(const StageContext& ctx) const {
 }
 
 bool DefaultStages::WaitRoutes(const StageContext& ctx) const {
-  return impl_->executor->RouteHints(ctx.n_tokens, ctx.error);
+  const auto& layer = LayerAccess::Device(ctx.layer);
+  const bool wide_pairs = layer.ffn_gate_exps.type == core::GgmlType::kQ4_K ||
+                          layer.ffn_gate_exps.type == core::GgmlType::kQ5_K;
+  return impl_->executor->RouteHints(ctx.n_tokens, ctx.error, wide_pairs);
 }
 
 void DefaultStages::CompactRoutes(const StageContext& ctx,

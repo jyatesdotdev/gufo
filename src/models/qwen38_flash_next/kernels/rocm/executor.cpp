@@ -2593,8 +2593,8 @@ bool Executor::WaitCounts(std::uint32_t n_tokens,
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool wide_pairs) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -2646,9 +2646,10 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
       }
     }
   };
-  if (WidePrefill(n_tokens)) {
+  if (wide_pairs && WidePrefill(n_tokens)) {
     // Prefill batches: one map of 128-token tiles serves the paired gate/up
-    // and the down projections.
+    // and the down projections. Q8_0 gates have no paired kernel and keep
+    // the separate projections' tiles.
     append(128);
     routed_wide_tiles_ = n_tiles;
   } else {
@@ -4174,7 +4175,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // One host holds each expert's full intermediate width; a TP2 rank holds its
   // share of every expert.
   const std::uint32_t expert_ff = l.ffn_gate_exps.rows;
-  if (!RouteHints(n_tokens, error_msg)) {
+  // The paired 128-token gate/up kernel decodes Q4_K and Q5_K; Q8_0 gates
+  // keep the separate projections' tiles.
+  const bool wide_pairs = l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+                          l.ffn_gate_exps.type == GgmlType::kQ5_K;
+  if (!RouteHints(n_tokens, error_msg, wide_pairs)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
       *error_msg += index == ext::qwen::flash_next::Layer::kMtp
