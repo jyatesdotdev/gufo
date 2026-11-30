@@ -129,7 +129,7 @@ if (ENGINE_ENABLE_HIP)
 
   add_executable(qwen38_flash_next_tp_probe EXCLUDE_FROM_ALL tp_probe.cpp)
   target_link_libraries(qwen38_flash_next_tp_probe PRIVATE
-    gufo_qwen38_flash_next hip::host)
+    qwen38_flash_next_test_hip)
 
   # Batched-decode probe: the same program on both ranks over one RDMA pair,
   # with no control channel, scheduler or executor.
@@ -137,7 +137,7 @@ if (ENGINE_ENABLE_HIP)
     add_executable(qwen38_flash_next_tp_batched_probe EXCLUDE_FROM_ALL
       tp_batched_probe.cpp)
     target_link_libraries(qwen38_flash_next_tp_batched_probe PRIVATE
-      gufo_qwen38_flash_next hip::host)
+      qwen38_flash_next_test_hip)
   endif()
 
   add_executable(qwen38_flash_next_dense_gemm_bench EXCLUDE_FROM_ALL
