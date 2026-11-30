@@ -39,6 +39,7 @@ gufo serve [server options] <modality> [model options]
 | `image` | Image generation and editing | `/v1/images/generations`, `/v1/images/edits` |
 | `video` | Video generation | `/v1/videos` |
 | `decision` | Decision models | `/v1/systemone` |
+| `rerank` | Reranking models | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` |
 
 One process serves one model. To offer several models under one URL, put
 them behind [llama-swap](server.md#llama-swap).
@@ -49,7 +50,7 @@ These server options work with every modality:
 | --- | --- | --- |
 | `--host`, `-i` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` inside a container, or `::` for IPv6 and IPv4. |
 | `--port`, `-p` | `8080` | Port to listen on. |
-| `--max-connections` | 16 | Open HTTP connections; more wait or are refused. |
+| `--max-connections` | 16 | HTTP connections serving a request; more are refused. Idle kept-alive connections are closed to admit new ones. |
 | `--max-request-bytes` | 8 MiB | Largest request body. Raise it for audio and image uploads. |
 | `--log-level` | `info` | `error`, `warn`, `info` or `debug`; `-v` means `debug`. |
 | `--served-model-name` | per model | The model ID clients send. Repeat it to accept aliases. |
@@ -64,10 +65,15 @@ These server options work with every modality:
 **Model and memory**
 
 - `--model`, `-m`: the GGUF file. For sharded files, pass the first shard.
+  An extension's provider can also accept a model directory.
 - `--context`, `-c`: tokens per request. The default is the model's native
   context; lower it to fit more sessions in memory.
 - `--sessions`, `-j` (server only): requests that compute at the same time,
-  1 by default. Each session reserves memory for a full context.
+  1 by default. Each session reserves memory for a full context. With Qwen3.8
+  Flash-Next and Qwen3.8 27B on Linux, more sessions than fit at full context
+  share the memory of those that do: a request runs when its prompt and the
+  first 8,192 generated tokens fit, and waits otherwise. `/props` reports the
+  longest prompt as `max_prompt_tokens`.
 
 **Sampling**
 
@@ -102,7 +108,8 @@ the same distribution.
 - `--speculative`: `off`, or the mode a model offers: `dflash2`
   ([Qwen3.8 27B](models/qwen3.8-27b.md)), `mtp`
   ([Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md)), `dspark`
-  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md)).
+  ([DeepSeek V4 Flash](models/deepseek-v4-flash.md),
+  [Inkling 2 Mini](models/inkling-2-mini.md)).
 - `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.
@@ -144,6 +151,9 @@ broken output, then delete the file: it holds whole conversations.
   ([LoRA adapters](models/qwen-image-2.1.md#lora-adapters)).
 - **Video:** `gufo serve video` and `gufo video`; see
   [MiniMax H3](models/minimax-h3.md).
+- **Reranking:** `gufo serve rerank --model DIR` scores documents against a
+  query; see [Reranking](internal/server.md#reranking). The model comes from an
+  extension, which may add its own options.
 - **Decisions:** `gufo serve decision --model PATH` answers at
   `POST /v1/systemone`, and `gufo decide --model PATH --request request.json`
   (or `--jsonl` on standard input) answers without HTTP. `--context` limits
@@ -161,3 +171,20 @@ gufo bench --model "$MODEL" --n-prompt 2048 --n-gen 128
 
 `gufo eval` sends a pinned set of questions to a running server and grades the
 answers, to check that a setup gives correct results as well as fast ones.
+
+When a request fails before an HTTP status arrives, the report sets that
+question's `execution.status` to `transport_error` and `execution.error_code`
+to one of: `request_timeout`, `invalid_request`, `resolve_failed`,
+`connect_failed`, `proxy_unsupported`, `proxy_failed`, `tls_failed`,
+`certificate_invalid`, `tls_roots_unavailable`, `transfer_failed`,
+`response_incomplete`, `protocol_error`, `response_too_large` or
+`internal_error`. Redirects are not followed.
+
+`gufo eval` reads proxies as curl does: `http_proxy` for `http://` servers
+(`HTTP_PROXY` is ignored except on Windows, where variable names ignore case),
+`https_proxy` or `HTTPS_PROXY` for `https://`
+servers, then `all_proxy` or `ALL_PROXY`, and skips hosts listed in `no_proxy`
+or `NO_PROXY`. Only plain `http://` proxies work; SOCKS and HTTPS proxies fail
+with `proxy_unsupported`. HTTPS servers are verified against
+`NIX_SSL_CERT_FILE` when it is set, otherwise `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, otherwise the system's certificates.

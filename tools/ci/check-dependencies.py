@@ -26,14 +26,17 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "rocPRIM",
     "rocWMMA",
     "OpenSSL",
-    "libpng",
-    "libjpeg-turbo",
     "libwebp",
     "libopus",
     "httparse (Rust crate)",
+    "hyper, hyper-util, http-body-util, http (Rust crates)",
+    "tokio, bytes, socket2 (Rust crates)",
+    "rustls, rustls-webpki, ring, tokio-rustls, rustls-native-certs (Rust crates)",
     "png (Rust crate)",
     "Rust standard library and crates",
     "symphonia (Rust crates)",
+    "zune-jpeg, zune-core (Rust crates)",
+    "sha2, digest, cpufeatures (Rust crates)",
     "DS4",
     "h3.c",
     "ccv TensorOps ancestry",
@@ -41,6 +44,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "ICU",
     "curl / libcurl",
     "FFmpeg",
+    "Loom / hrx-system",
 }
 
 REQUIRED_EVALUATION_COMPONENTS = {

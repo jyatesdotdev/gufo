@@ -378,6 +378,10 @@ public:
     owner_->SendInvalidate(id_);
     inner_->Invalidate();
   }
+  [[nodiscard]] std::shared_ptr<mem::StateAccount> state_account()
+      const override {
+    return inner_->state_account();
+  }
   /// Deliberately not forwarded; see `TpMirroredRunner`.
   void SetCancellationCheck(const CancellationCheck&) override {}
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
@@ -820,6 +824,26 @@ public:
     owner_->SyncCacheOp({.op = TpInstructionOp::kBeginRestore,
                          .state = pair.id,
                          .positions = split.peer});
+  }
+  [[nodiscard]] std::vector<cache::RestoredRows> BeginSharedRestore(
+      cache::Slot& slot, std::span<const cache::ComponentPosition> positions,
+      std::span<const cache::RestoreSource> sources) override {
+    auto& pair = As(slot);
+    const auto split = Split(positions);
+    std::vector<cache::RestoreSource> own_sources;
+    own_sources.reserve(sources.size());
+    for (const auto& source : sources) {
+      if (source.component.value < kPeerBase) {
+        own_sources.push_back(source);
+      }
+    }
+    auto restored =
+        inner_->BeginSharedRestore(pair.inner(), split.own, own_sources);
+    pair.restored = {};
+    owner_->SyncCacheOp({.op = TpInstructionOp::kBeginRestore,
+                         .state = pair.id,
+                         .positions = split.peer});
+    return restored;
   }
   [[nodiscard]] bool Validate(
       cache::Slot& slot,
@@ -1348,8 +1372,26 @@ sampling::JsonConstraint::ToolFormat TpMirroredRunner::ToolFormat() const {
   return inner_->ToolFormat();
 }
 
+std::string TpMirroredRunner::ToolDialectId() const {
+  return inner_->ToolDialectId();
+}
+
 TextModelRunner::ReasoningTags TpMirroredRunner::ReasoningBudgetTags() const {
   return inner_->ReasoningBudgetTags();
+}
+
+TextModelRunner::ReasoningMarkup TpMirroredRunner::ReasoningDelimiters() const {
+  return inner_->ReasoningDelimiters();
+}
+
+std::optional<sampling::JsonConstraint::ToolSyntax>
+TpMirroredRunner::ToolGrammarSyntax(const ChatRequest& request) const {
+  return inner_->ToolGrammarSyntax(request);
+}
+
+std::optional<TextModelRunner::ReasoningMarkup>
+TpMirroredRunner::ReasoningGrammarMarkers(const ChatRequest& request) const {
+  return inner_->ReasoningGrammarMarkers(request);
 }
 
 std::uint32_t TpMirroredRunner::VocabularySize() const {
@@ -1585,10 +1627,29 @@ private:
 std::unique_ptr<ComponentCacheResources>
 TpMirroredRunner::CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                                 std::size_t ram) const {
-  auto resources = inner_->CreateComponentCacheResources(ledger, ram);
+  return WrapComponentCacheResources(
+      inner_->CreateComponentCacheResources(ledger, ram));
+}
+
+std::unique_ptr<ComponentCacheResources>
+TpMirroredRunner::CreateComponentCacheResourcesForSessions(
+    cache::ResourceLedger& ledger, std::size_t ram_bytes,
+    std::size_t sessions) const {
+  return WrapComponentCacheResources(
+      inner_->CreateComponentCacheResourcesForSessions(ledger, ram_bytes,
+                                                         sessions));
+}
+
+std::unique_ptr<ComponentCacheResources>
+TpMirroredRunner::WrapComponentCacheResources(
+    std::unique_ptr<ComponentCacheResources> resources) const {
   if (resources == nullptr || resources->adapter == nullptr) {
     throw std::runtime_error("TP2 needs a runner with a component cache");
   }
+  // Control operations (begin-restore, validate, load-stashed) share rank 1's
+  // sequential control channel with decode steps, so restores must stay
+  // serialized outside active decode exchanges.
+  resources->restore_beside_decode = false;
   auto pair =
       std::make_unique<PairAdapter>(this, std::move(resources->adapter));
   const auto largest_component = pair->LargestComponent();
@@ -1969,9 +2030,19 @@ void TpMirroredRunner::AdvanceBatch(
   }
 }
 
+std::string TpMirroredRunner::HeldText(
+    const TextRunnerState& state,
+    std::optional<TextRunnerToken> unadvanced) const {
+  return inner_->HeldText(Mirrored(state).inner(), unadvanced);
+}
+
 std::size_t TpMirroredRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return inner_->CheckpointPosition(Mirrored(state).inner());
+}
+
+void TpMirroredRunner::Idle() const {
+  inner_->Idle();
 }
 
 void TpMirroredRunner::PrepareCancellation(TextRunnerState& state) const {

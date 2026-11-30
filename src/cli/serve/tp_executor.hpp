@@ -186,9 +186,15 @@ public:
   BuildConstraintVocabulary() const override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
       const override;
+  [[nodiscard]] std::string ToolDialectId() const override;
   /// Rank 1 builds a request's reasoning budget with its own runner, so rank
   /// 0 must build it from the same tags, control tokens and vocabulary.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override;
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override;
+  [[nodiscard]] std::optional<sampling::JsonConstraint::ToolSyntax>
+  ToolGrammarSyntax(const ChatRequest& request) const override;
+  [[nodiscard]] std::optional<ReasoningMarkup> ReasoningGrammarMarkers(
+      const ChatRequest& request) const override;
   [[nodiscard]] std::uint32_t VocabularySize() const override;
   [[nodiscard]] DeviceProbeStatus PollDevice() const override;
   [[nodiscard]] bool DeviceUsable() const override;
@@ -218,6 +224,10 @@ public:
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram) const override;
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(cache::ResourceLedger& ledger,
+                                           std::size_t ram_bytes,
+                                           std::size_t sessions) const override;
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override;
   void ReconcileComponentState(TextRunnerState& state,
@@ -250,11 +260,18 @@ public:
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override;
   void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override;
+  [[nodiscard]] std::string HeldText(
+      const TextRunnerState& state,
+      std::optional<TextRunnerToken> unadvanced) const override;
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
   void PrepareCancellation(TextRunnerState& state) const override;
+  void Idle() const override;
 
 private:
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  WrapComponentCacheResources(
+      std::unique_ptr<ComponentCacheResources> resources) const;
   class State;
   class CallScope;
   class Bulk;

@@ -1,13 +1,11 @@
 #include "src/cli/serve/image_service.hpp"
 
-#include <png.h>
-
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
@@ -17,8 +15,11 @@
 #include <variant>
 
 #include "gufo/ext/registry.hpp"
+#include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/base64.hpp"
 #include "src/core/image.hpp"
+#include "src/core/rust/callback.hpp"
 #include "src/ext/image.hpp"
 
 namespace gufo::server {
@@ -39,19 +40,6 @@ void CheckImage(const ext::ImageBuffer& image) {
     throw std::invalid_argument("invalid RGBA image dimensions");
 }
 
-struct PngOutput {
-  std::vector<std::uint8_t> bytes;
-  std::size_t used{0};
-};
-
-void WritePng(png_structp png, png_bytep data, png_size_t size) {
-  auto& output = *static_cast<PngOutput*>(png_get_io_ptr(png));
-  if (size > output.bytes.size() - output.used)
-    png_error(png, "output PNG exceeds its allocation");
-  std::memcpy(output.bytes.data() + output.used, data, size);
-  output.used += size;
-}
-
 std::string LoraList(const std::vector<ext::ImageLora>& loras) {
   std::ostringstream list;
   for (const auto& lora : loras)
@@ -65,85 +53,29 @@ std::string LoraList(const std::vector<ext::ImageLora>& loras) {
 ext::ImageBuffer DecodeImage(std::span<const std::uint8_t> bytes) {
   if (bytes.size() > core::kMaxEncodedImageBytes || bytes.size() < 8)
     throw std::invalid_argument("invalid or oversized input image");
-  if (png_sig_cmp(bytes.data(), 0, 8) != 0) {
-    const auto rgb = core::DecodeImage(bytes);
-    ext::ImageBuffer image{
-        static_cast<int>(rgb.width), static_cast<int>(rgb.height), {}};
-    image.rgba.resize(static_cast<std::size_t>(rgb.width) * rgb.height * 4);
-    for (std::size_t i = 0; i < image.rgba.size() / 4; ++i) {
-      std::memcpy(image.rgba.data() + 4 * i, rgb.pixels.data() + 3 * i, 3);
-      image.rgba[4 * i + 3] = 255;
-    }
-    return image;
-  }
-  png_image png{};
-  png.version = PNG_IMAGE_VERSION;
-  if (!png_image_begin_read_from_memory(&png, bytes.data(), bytes.size()))
-    throw std::invalid_argument("cannot decode PNG image");
-  const auto cleanup = std::unique_ptr<png_image, decltype(&png_image_free)>(
-      &png, png_image_free);
-  if (!png.width || !png.height ||
-      static_cast<std::uint64_t>(png.width) * png.height >
-          core::kMaxImagePixels)
-    throw std::invalid_argument("PNG image dimensions exceed limits");
-  png.format = PNG_FORMAT_RGBA;
-  ext::ImageBuffer image{
-      static_cast<int>(png.width), static_cast<int>(png.height), {}};
-  image.rgba.resize(PNG_IMAGE_SIZE(png));
-  if (!png_image_finish_read(&png, nullptr, image.rgba.data(), 0, nullptr))
-    throw std::invalid_argument("invalid PNG image data");
-  return image;
+  auto image = core::DecodeImageRgba(bytes);
+  return {static_cast<int>(image.width), static_cast<int>(image.height),
+          std::move(image.rgba)};
 }
 
 std::vector<std::uint8_t> EncodePng(const ext::ImageBuffer& image) {
   CheckImage(image);
-  png_image geometry{};
-  geometry.width = image.width;
-  geometry.height = image.height;
-  geometry.format = PNG_FORMAT_RGBA;
-  const auto output = std::make_unique<PngOutput>();
-  output->bytes.resize(PNG_IMAGE_PNG_SIZE_MAX(geometry));
-  auto png = png_create_write_struct(
-      PNG_LIBPNG_VER_STRING, nullptr,
-      [](png_structp p, png_const_charp) { png_longjmp(p, 1); }, nullptr);
-  if (!png)
-    throw std::runtime_error("cannot allocate PNG encoder");
-  auto info = png_create_info_struct(png);
-  if (!info) {
-    png_destroy_write_struct(&png, nullptr);
-    throw std::runtime_error("cannot allocate PNG metadata");
-  }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_write_struct(&png, &info);
-    throw std::runtime_error("cannot encode output PNG");
-  }
-  png_set_write_fn(png, output.get(), WritePng, nullptr);
-  png_set_IHDR(png, info, image.width, image.height, 8, PNG_COLOR_TYPE_RGBA,
-               PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
-               PNG_FILTER_TYPE_DEFAULT);
-  png_set_sRGB(png, info, PNG_sRGB_INTENT_PERCEPTUAL);
-  png_set_compression_level(png, 1);
-  png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_ALL_FILTERS);
-  png_write_info(png, info);
-  for (int row = 0; row < image.height; ++row)
-    png_write_row(png, const_cast<png_bytep>(image.rgba.data() +
-                                             static_cast<std::size_t>(row) *
-                                                 image.width * 4));
-  png_write_end(png, info);
-  png_destroy_write_struct(&png, &info);
-  output->bytes.resize(output->used);
-  return std::move(output->bytes);
+  return core::EncodePngRgba(static_cast<std::uint32_t>(image.width),
+                             static_cast<std::uint32_t>(image.height),
+                             image.rgba);
 }
 
 void ValidateImageRequest(const ext::ImageRequest& request) {
   if (request.prompt.size() > (64U << 10U))
     throw std::invalid_argument("image prompt exceeds 64 KiB");
+  // 4.5 MiP admits every Qwen-Image-2.1 recommended size; the largest,
+  // 2400 x 1792, is 4.1 MiP (#1324).
   if (request.width < 32 || request.height < 32 || request.width % 32 ||
       request.height % 32 || request.width > 4096 || request.height > 4096 ||
-      static_cast<std::uint64_t>(request.width) * request.height > 4194304)
+      static_cast<std::uint64_t>(request.width) * request.height > 4718592)
     throw std::invalid_argument(
-        "image size must be multiples of 32, at most 4096 per side and 4 "
-        "megapixels");
+        "image size must be multiples of 32, at most 4096 per side and "
+        "4.5 megapixels");
   if (request.steps != 0 && (request.steps < 2 || request.steps > 100))
     throw std::invalid_argument("image steps must be between 2 and 100");
   if (request.images.size() > 10)
@@ -416,6 +348,182 @@ std::vector<GeneratedImage> GenerateImages(
     request.seed = (request.seed + 1) & kMaxImageSeed;
   }
   return images;
+}
+
+namespace {
+
+/// What the Rust image request decoder asks and reports.
+struct ImageDecoder {
+  const ImageService& service;
+  ext::ImageRequest request{};
+  std::vector<GufoImageLora> loras{};
+  std::optional<ImageRequestRejection> rejection{};
+  core::ffi::CallbackFailure failure{};
+};
+
+std::string_view View(const std::uint8_t* data, std::size_t len) {
+  return len == 0 ? std::string_view()
+                  : std::string_view(reinterpret_cast<const char*>(data), len);
+}
+
+GufoImageText Borrow(std::string_view text) {
+  return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
+}
+
+/// An upload's bytes, or base64 or a data URL inline; URLs are never fetched.
+/// Nullopt for inline text that is not base64.
+std::optional<ext::ImageBuffer> LoadImage(std::int32_t source,
+                                          std::span<const std::uint8_t> bytes) {
+  if (source == GUFO_IMAGE_UPLOAD)
+    return DecodeImage(bytes);
+  const auto text = View(bytes.data(), bytes.size());
+  if (text.starts_with("data:"))
+    return DecodeImage(core::ReadImageUrl(text));
+  std::vector<std::uint8_t> decoded;
+  if (core::DecodeBase64(text, {.max_decoded = core::kMaxEncodedImageBytes},
+                         decoded) != core::Base64Status::kOk)
+    return std::nullopt;
+  return DecodeImage(decoded);
+}
+
+constexpr GufoImageHost kImageHost{
+    .serves_model = [](void* context, const std::uint8_t* name,
+                       std::size_t len) noexcept -> int {
+      return core::ffi::Call<ImageDecoder>(
+          context, -1, [&](ImageDecoder& decoder) {
+            return decoder.service.serves_model(View(name, len)) ? 1 : 0;
+          });
+    },
+    .load_image = [](void* context, std::int32_t source,
+                     const std::uint8_t* bytes, std::size_t len,
+                     std::int32_t* width,
+                     std::int32_t* height) noexcept -> int {
+      return core::ffi::Call<ImageDecoder>(
+          context, -1, [&](ImageDecoder& decoder) {
+            auto image = LoadImage(source, std::span(bytes, len));
+            if (!image)
+              return 1;
+            *width = image->width;
+            *height = image->height;
+            if (source == GUFO_IMAGE_UPLOAD)
+              decoder.request.images.push_back(std::move(*image));
+            else
+              decoder.request.init_image = std::move(image);
+            return 0;
+          });
+    },
+    .accept = [](void* context,
+                 const GufoImageAccepted* accepted) noexcept -> int {
+      return core::ffi::Call<ImageDecoder>(
+          context, -1, [&](ImageDecoder& decoder) {
+            const auto text = [](GufoImageText value) {
+              return std::string(View(value.data, value.len));
+            };
+            decoder.request.prompt = text(accepted->prompt);
+            decoder.request.negative_prompt = text(accepted->negative_prompt);
+            if (accepted->lora_count != 0)
+              decoder.loras.assign(accepted->loras,
+                                   accepted->loras + accepted->lora_count);
+            return 0;
+          });
+    },
+    .reject =
+        [](void* context, std::int32_t status, const std::uint8_t* message,
+           std::size_t len) noexcept {
+          core::ffi::Call<ImageDecoder>(context, [&](ImageDecoder& decoder) {
+            if (status != 400 && status != 404)
+              throw std::logic_error(
+                  "image decoder rejected with a status it does not answer");
+            decoder.rejection = {status, std::string(View(message, len))};
+          });
+        },
+};
+
+}  // namespace
+
+std::variant<DecodedImageRequest, ImageRequestRejection> DecodeImageRequest(
+    GufoImageApi api, const HttpRequest& request, const ImageService& service) {
+  // sdapi selects adapters by listing path, OpenAI by name.
+  const auto& files = service.loras().files;
+  const bool sdapi =
+      api == GUFO_IMAGE_API_TXT2IMG || api == GUFO_IMAGE_API_IMG2IMG;
+  const auto listings =
+      sdapi ? service.LoraListings() : std::vector<ImageLoraListing>{};
+  std::vector<GufoImageText> names, paths;
+  names.reserve(files.size());
+  for (const auto& [name, path] : files)
+    names.push_back(Borrow(name));
+  for (const auto& listing : listings)
+    paths.push_back(Borrow(listing.path));
+  const std::string content_type = request.header("content-type");
+  const GufoImageRequest input{
+      .api = static_cast<std::int32_t>(api),
+      .content_type = Borrow(content_type),
+      .body = Borrow(request.body),
+      .loras = {
+          .names = names.data(), .paths = paths.data(), .count = names.size()}};
+  // The request defaults go in; the decoded values come out.
+  ImageDecoder decoder{.service = service};
+  GufoImageOptions options{};
+  options.width = decoder.request.width;
+  options.height = decoder.request.height;
+  options.strength = decoder.request.strength;
+  const auto status =
+      gufo_image_decode(&input, &options, &kImageHost, &decoder);
+  decoder.failure.Rethrow();
+  switch (status) {
+    case GUFO_IMAGE_ACCEPTED:
+      break;
+    case GUFO_IMAGE_REJECTED:
+      if (decoder.rejection)
+        return std::move(*decoder.rejection);
+      throw std::logic_error("image decoder rejected without a reason");
+    case GUFO_IMAGE_NO_MEMORY:
+      throw std::bad_alloc();
+    case GUFO_IMAGE_MULTIPART_INTERNAL:
+      throw std::runtime_error("Rust multipart parser failed internally");
+    case GUFO_IMAGE_STOPPED:
+    case GUFO_IMAGE_INTERNAL:
+      throw std::logic_error("image request decoder failed");
+  }
+  auto& generation = decoder.request;
+  generation.width = options.width;
+  generation.height = options.height;
+  generation.steps = options.steps;
+  generation.strength = options.strength;
+  if (options.has_guidance)
+    generation.guidance_scale = static_cast<float>(options.guidance_scale);
+  generation.seed = options.random_seed ? RandomImageSeed() : options.seed;
+  if (options.default_loras)
+    generation.loras = service.loras().defaults;
+  for (const auto& lora : decoder.loras)
+    // Converting an out-of-range double to float is undefined; the decoder
+    // bounds every scale to 10 in magnitude.
+    generation.loras.push_back({.name = files.at(lora.index).first,
+                                .scale = static_cast<float>(lora.scale)});
+  if (options.init_from_upload) {
+    // Below full strength, the first upload is the start image; any further
+    // images stay references.
+    if (generation.images.empty())
+      throw std::logic_error("image decoder chose a missing upload");
+    generation.init_image = std::move(generation.images.front());
+    generation.images.erase(generation.images.begin());
+  }
+  switch (options.background) {
+    case 0:
+      generation.background = ext::ImageBackground::kAuto;
+      break;
+    case 1:
+      generation.background = ext::ImageBackground::kOpaque;
+      break;
+    case 2:
+      generation.background = ext::ImageBackground::kTransparent;
+      break;
+    default:
+      throw std::logic_error("image decoder returned an unknown background");
+  }
+  return DecodedImageRequest{.request = std::move(generation),
+                             .count = options.count};
 }
 
 }  // namespace gufo::server

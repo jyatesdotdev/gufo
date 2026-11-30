@@ -155,7 +155,8 @@
               "speech_synthesis",
               "image_generation",
               "video_generation",
-              "decision"
+              "decision",
+              "rerank"
             ]
           },
           "keys": {
@@ -304,6 +305,14 @@
                 }
               },
               "voices": {
+                "type": "boolean"
+              },
+              "hardware_queues": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 7
+              },
+              "hip": {
                 "type": "boolean"
               }
             },
