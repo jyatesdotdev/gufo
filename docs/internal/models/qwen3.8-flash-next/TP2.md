@@ -494,23 +494,20 @@ On both hosts, from one commit (record it and the binary hash):
 
 ## Open
 
-1. **Target verification on the split head**: only greedy drafts score half
-   the vocabulary. Verification rows and the frontier row the host samples
-   from still use the full head on both ranks.
-2. **Short prompts over USB4**: a fresh 2K prompt prefills more slowly than on
+1. **Short prompts over USB4**: a fresh 2K prompt prefills more slowly than on
    one host (1,300 against 1,492 tok/s, Q4 AR). On September 29, apparently
    still over the ConnectX link, the pair reached 1,541 tok/s there.
-3. **Q8 MTP with several users**: at C8 it trails AR (117.7 against
+2. **Q8 MTP with several users**: at C8 it trails AR (117.7 against
    131.8 tok/s), and its rates vary by up to 17% between server starts.
-4. **Q4 perplexity drift**: TP2 Q4 now scores 2.1182 against 2.1093 on
+3. **Q4 perplexity drift**: TP2 Q4 now scores 2.1182 against 2.1093 on
    September 27 on the same WikiText-2 windows; not attributed.
-5. **MTP oracle**: `--mtp-audit` fails its round 9 wide-attention check by a
+4. **MTP oracle**: `--mtp-audit` fails its round 9 wide-attention check by a
    relative RMS of about 1e-6, on builds before and after the Q8 expert route.
-6. **Seeded sampling after upstream merges**: one seeded case changed output
+5. **Seeded sampling after upstream merges**: one seeded case changed output
    after a merge of upstream `main` in late September; not attributed.
-7. **Q8 against an official reference**: Gufo and llama.cpp differ by KL
+6. **Q8 against an official reference**: Gufo and llama.cpp differ by KL
    about 0.09; which is closer to the original model is open.
-8. **`tool-native-schemas` after a reused reply**: its literal-history case
+7. **`tool-native-schemas` after a reused reply**: its literal-history case
    reuses a live state whose 24 reply tokens were decoded, then prefills the
    tool result. Under TP2 the model then adds a warning after `DONE`
    (end-of-text -2.61 against `\n\n` -0.13; one host: -0.31 against -1.36;
@@ -569,3 +566,40 @@ APIs. Request `cache_persist=false` reaches the scheduler on TP2 as well as on
 one host, so rank 0 does not persist that checkpoint.
 Linux-only TP control sources are excluded from Windows builds;
 this does not add a Windows RDMA backend.
+
+## Upstream alignment and split LM head (December 1, 2026)
+
+As of December 1, 2026, the TP2 branch builds directly on `upstream/main`
+(`74e1c5cf`) plus three upstream seam PRs opened against `gufo-org/gufo`:
+
+- PR #1559: `MixerHeads` parameterization in `device_model` and `Executor`.
+- PR #1560: `DiskStore::SetRemovalObserver` and raised manifest limits
+  (`1024` components, `262144` references).
+- PR #1561: `Stages` lifecycle and `ReduceOutput` hooks (`kNoDecodeGraphs`,
+  `kNoDecodeOverlap`, `kReduceOutputs`).
+
+TP2-only implementation is isolated into sibling files (`kernels_tp.hip.cpp`,
+`executor_tp.cpp`, `device_model_tp.cpp`, `src/cli/serve/tp_serve.{hpp,cpp}`)
+to keep merge conflicts with upstream `main` localized. Rank startup logs
+`event=rdma_ready` with device/port/link/GID/MTU/window mode, and peer-store
+recovery (`tp_peer_store.cpp`) runs parallel restore/pre-warming and read-ahead.
+
+On Fedora 43 (`kernel 7.3.6`) with `thunderbolt-ringfix/7.3.6.2`, `usb4_rdma0`
+with DMA-BUF device windows (`windows=gpu_send`) reached queued all-reduce p50
+latencies (`tp_batched_probe --allreduce-bench 200`) of 29.1 µs (10 KB),
+29.8 µs (20 KB), 35.3 µs (80 KB), and 753.8 µs (5 MiB). Splitting the 248K
+Q8_0 LM head (`ScoreOutput`, `TwoRankGatherHalves`, `AssembleSplitLogits`)
+for AR decode, MTP verification, prefill tail, and batched decode improved
+warm Q4 throughput on `gpu-tp2` (`UD-Q4_K_XL` + shared Q8_0 MTP) with identical
+output checksums (`sha256=d7990aa3478e925d`):
+
+| Workload | Pre-split Q4 baseline | Split LM head (`ScoreOutput`) | Gain |
+| --- | ---: | ---: | ---: |
+| AR greedy (256 tokens) | 40.72 tok/s | 43.19 tok/s (median of 3) | +6.1% |
+| MTP greedy (256 tokens) | 84.29 tok/s (85.45–86.01 warm) | 88.67 tok/s (median of 3) | +3.7–5.2% |
+| C4 MTP concurrent | 125.97 tok/s | 131.54 tok/s | +4.4% |
+| Prefill 4K / 16K | 1993.13 / 2110.04 tok/s | 1989.97 / 2110.85 tok/s | ±0% |
+
+Remaining `rocprofv3` decode targets recorded for follow-up work are
+`WaitValueKernel` + `AddRowsBroadcast` fusion (96 launches/token, 3.77 ms/token
+wait in AR) and graph-safe collective replay (~9.5% eager host idle gaps).
