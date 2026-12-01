@@ -22,9 +22,9 @@
 
 #include "src/cache/disk.hpp"
 #include "src/cache/ledger.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/core/json.hpp"
+#include "src/core/logging/logging.hpp"
 
 namespace gufo::server {
 namespace {

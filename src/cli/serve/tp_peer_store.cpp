@@ -17,7 +17,7 @@
 #include <utility>
 
 #include "src/cache/disk.hpp"
-#include "src/cli/serve/logging.hpp"
+#include "src/core/logging/logging.hpp"
 
 namespace gufo::server {
 namespace {

@@ -10,8 +10,8 @@
 #include <stop_token>
 #include <utility>
 
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/tp_control.hpp"
+#include "src/core/logging/logging.hpp"
 #if defined(GUFO_HAS_TP2_CONTROL)
 #include "src/cli/serve/tp_peer_store.hpp"
 #endif
