@@ -25,18 +25,6 @@ namespace gufo::models::qwen38_flash_next::rocm {
 
 namespace flash_next = ext::qwen::flash_next;
 
-namespace {
-
-void WidenBF16(const std::uint16_t* src, float* dst,
-               std::size_t count) noexcept {
-  for (std::size_t i = 0; i < count; ++i) {
-    const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
-    std::memcpy(dst + i, &bits, sizeof(float));
-  }
-}
-
-}  // namespace
-
 namespace detail {
 
 bool Uploader::Source(const TensorRef& t, std::size_t size, void* device,
@@ -553,13 +541,13 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     const std::size_t bytes =
         std::size_t{prefix_rows} * (head.cols / 256) * 144;
     void* q4k = nullptr;
-    if (hipMalloc(&q4k, bytes + kTailMargin) != hipSuccess)
+    if (hipMalloc(&q4k, bytes + detail::kTailMargin) != hipSuccess)
       return fail("device allocation failed for the Q4_K draft head");
     allocations_.push_back(q4k);
-    bytes_ += bytes + kTailMargin;
+    bytes_ += bytes + detail::kTailMargin;
     QuantizeQ8_0ToQ4K(head.data, q4k, prefix_rows, head.cols, nullptr);
-    if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0, kTailMargin,
-                       nullptr) != hipSuccess ||
+    if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
+                       detail::kTailMargin, nullptr) != hipSuccess ||
         hipStreamSynchronize(nullptr) != hipSuccess)
       return fail("Q4_K draft head quantization failed");
     draft_output_.data = q4k;
@@ -611,6 +599,14 @@ bool DeviceModel::UseDraftSource(const DeviceTensor& head,
   draft_source_ = head;
   draft_source_bytes_ = row_bytes * head.rows;
   return true;
+}
+
+void WidenBF16(const std::uint16_t* src, float* dst,
+               std::size_t count) noexcept {
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
