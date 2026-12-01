@@ -349,9 +349,10 @@ public:
     /// callback is required only when DeviceModel carries world_size > 1.
     std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
         all_reduce;
-    /// Exchanges `rows` rows of rank-local half-vocabulary logits (`[rows][half]`
-    /// packed at the start of `data`) and writes full `[rows][2 * half]` logits
-    /// into `data`. Optional; unset keeps full unsplit LM-head scoring.
+    /// Exchanges `rows` rows of rank-local half-vocabulary logits
+    /// (`[rows][half]` packed at the start of `data`) and writes full `[rows][2
+    /// * half]` logits into `data`. Optional; unset keeps full unsplit LM-head
+    /// scoring.
     std::function<bool(float*, std::uint32_t, std::uint32_t, hipStream_t,
                        std::string*)>
         gather_halves;
@@ -391,8 +392,8 @@ public:
       std::shared_ptr<Communicator> communicator, std::uint32_t hidden);
   /// Exchanges rank-local half-vocabulary logits (`[rows][half]` at `data`)
   /// and assembles full `[rows][2 * half]` logits in `data`.
-  [[nodiscard]] static std::function<
-      bool(float*, std::uint32_t, std::uint32_t, hipStream_t, std::string*)>
+  [[nodiscard]] static std::function<bool(float*, std::uint32_t, std::uint32_t,
+                                          hipStream_t, std::string*)>
   TwoRankGatherHalves(std::shared_ptr<Communicator> communicator,
                       std::uint32_t rank);
 

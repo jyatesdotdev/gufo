@@ -133,8 +133,8 @@ bool Executor::ScoreOutput(const float* x, float* dst, std::uint32_t rows,
     const bool dense_ok =
         batch ? DenseBatch(part, x_chunk, dst_chunk, chunk, error_msg)
               : Dense(part, x_chunk, dst_chunk, chunk, error_msg);
-    if (!dense_ok || !options_.gather_halves(dst_chunk, chunk, half, stream_,
-                                             error_msg)) {
+    if (!dense_ok ||
+        !options_.gather_halves(dst_chunk, chunk, half, stream_, error_msg)) {
       return false;
     }
     off += chunk;

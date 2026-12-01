@@ -156,10 +156,10 @@ __global__ void SplitArgmaxFinishKernel(const float* exchange,
 }
 
 __global__ void AssembleSplitLogitsVec4Kernel(const float4* __restrict__ left,
-                                             const float4* __restrict__ right,
-                                             float4* __restrict__ dst,
-                                             std::uint32_t rows,
-                                             std::uint32_t half4) {
+                                              const float4* __restrict__ right,
+                                              float4* __restrict__ dst,
+                                              std::uint32_t rows,
+                                              std::uint32_t half4) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= half4) {
     return;
@@ -223,11 +223,11 @@ void AssembleSplitLogits(const float* local, const float* peer, float* dst,
   if (half % 4 == 0) {
     const std::uint32_t half4 = half / 4;
     const unsigned blocks = (half4 + kThreads - 1) / kThreads;
-    hipLaunchKernelGGL(
-        AssembleSplitLogitsVec4Kernel, dim3(blocks, rows), dim3(kThreads), 0,
-        stream, reinterpret_cast<const float4*>(left),
-        reinterpret_cast<const float4*>(right), reinterpret_cast<float4*>(dst),
-        rows, half4);
+    hipLaunchKernelGGL(AssembleSplitLogitsVec4Kernel, dim3(blocks, rows),
+                       dim3(kThreads), 0, stream,
+                       reinterpret_cast<const float4*>(left),
+                       reinterpret_cast<const float4*>(right),
+                       reinterpret_cast<float4*>(dst), rows, half4);
     return;
   }
   const unsigned blocks = (half + kThreads - 1) / kThreads;
