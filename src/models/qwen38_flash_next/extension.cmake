@@ -84,6 +84,7 @@ gufo_extension_target(
     kernels/rocm/blaslt.cpp
     kernels/rocm/device_model.cpp
     kernels/rocm/executor.cpp
+    kernels/rocm/executor_tp.cpp
     kernels/rocm/batch.cpp
     kernels/rocm/stages.cpp
     weight_source.cpp
