@@ -7,8 +7,6 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,7 +17,6 @@
 #include <optional>
 #include <span>
 #include <sstream>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -40,10 +37,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/rerank_service.hpp"
 #include "src/cli/serve/sampling_request.hpp"
-#include "src/cli/serve/tp_control.hpp"
-#if defined(GUFO_HAS_TP2_CONTROL)
-#include "src/cli/serve/tp_peer_store.hpp"
-#endif
+#include "src/cli/serve/tp_serve.hpp"
 #include "src/cli/speculative_settings.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
 #include "src/core/diagnostics/linux_sysfs.h"
@@ -821,16 +815,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
-    std::uint32_t tp_rank = 0;
-    std::uint32_t tp_world_size = 1;
-    std::uint32_t tp_device = 0;
-    std::string tp_rdma_device;
-    std::uint32_t tp_rdma_port = 1;
-    std::int64_t tp_gid_index = -1;
-    std::uint32_t tp_bootstrap_port = 18515;
-    std::uint32_t tp_control_port = 18516;
-    std::string tp_bootstrap_host;
-    std::string tp_control_token;
+    TpCliOptions tp_opts;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -853,33 +838,7 @@ void PrintServeHelp(std::string_view program_name,
         "-c", "--context", "N",
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
-    parser.AddOption("", "--tp-world-size", "N",
-                     "Qwen3.8-Flash-Next TP world size (1 or 2)", "TP2",
-                     &tp_world_size);
-    parser.AddOption("", "--tp-rank", "N", "TP rank (0 or 1)", "TP2", &tp_rank);
-    parser.AddOption("", "--tp-bootstrap-host", "HOST",
-                     "Rank-1 address of the rank-0 RDMA bootstrap", "TP2",
-                     &tp_bootstrap_host);
-    parser.AddOption("", "--tp-bootstrap-port", "N",
-                     "TCP bootstrap port (default: 18515)", "TP2",
-                     &tp_bootstrap_port);
-    parser.AddOption("", "--tp-control-port", "N",
-                     "TCP worker control port (default: 18516)", "TP2",
-                     &tp_control_port);
-    parser.AddOption("", "--tp-control-token", "TOKEN",
-                     "Shared token for TP worker authentication", "TP2",
-                     &tp_control_token);
-    parser.AddOption("", "--tp-device", "N", "HIP device index", "TP2",
-                     &tp_device);
-    parser.AddOption("", "--tp-rdma-device", "NAME",
-                     "RDMA device (default: the host's only one)", "TP2",
-                     &tp_rdma_device);
-    parser.AddOption("", "--tp-rdma-port", "N", "RDMA device port (default: 1)",
-                     "TP2", &tp_rdma_port);
-    parser.AddOption("", "--tp-gid-index", "N",
-                     "RDMA GID index (default: 0 on InfiniBand, the port's "
-                     "RoCE v2 GID on RoCE)",
-                     "TP2", &tp_gid_index);
+    AddTpServeOptions(parser, tp_opts);
     parser.AddFlag("", "--enable-yarn",
                    "Flash-Next: YaRN for --context above the native 262144; "
                    "each session stays native until it holds more than "
@@ -1673,16 +1632,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
     std::size_t cache_disk_staging_bytes = 0;
-    std::uint32_t tp_rank = 0;
-    std::uint32_t tp_world_size = 1;
-    std::uint32_t tp_device = 0;
-    std::string tp_rdma_device;
-    std::uint32_t tp_rdma_port = 1;
-    std::int64_t tp_gid_index = -1;
-    std::uint32_t tp_bootstrap_port = 18515;
-    std::uint32_t tp_control_port = 18516;
-    std::string tp_bootstrap_host;
-    std::string tp_control_token;
+    TpCliOptions tp_opts;
     bool log_progress = false;
     bool enable_yarn = false;
     std::string trace_path;
@@ -1716,34 +1666,7 @@ int RunServe(std::span<const char* const> args) {
         "-c", "--context", "N",
         "Context tokens per session (default: 0 = model native context)",
         "Model", &max_context);
-    llm_parser.AddOption("", "--tp-world-size", "N",
-                         "Qwen3.8-Flash-Next TP world size (1 or 2)", "TP2",
-                         &tp_world_size);
-    llm_parser.AddOption("", "--tp-rank", "N", "TP rank (0 or 1)", "TP2",
-                         &tp_rank);
-    llm_parser.AddOption("", "--tp-bootstrap-host", "HOST",
-                         "Rank-1 address of the rank-0 RDMA bootstrap", "TP2",
-                         &tp_bootstrap_host);
-    llm_parser.AddOption("", "--tp-bootstrap-port", "N",
-                         "TCP bootstrap port (default: 18515)", "TP2",
-                         &tp_bootstrap_port);
-    llm_parser.AddOption("", "--tp-control-port", "N",
-                         "TCP worker control port (default: 18516)", "TP2",
-                         &tp_control_port);
-    llm_parser.AddOption("", "--tp-control-token", "TOKEN",
-                         "Shared token for TP worker authentication", "TP2",
-                         &tp_control_token);
-    llm_parser.AddOption("", "--tp-device", "N", "HIP device index", "TP2",
-                         &tp_device);
-    llm_parser.AddOption("", "--tp-rdma-device", "NAME",
-                         "RDMA device (default: the host's only one)", "TP2",
-                         &tp_rdma_device);
-    llm_parser.AddOption("", "--tp-rdma-port", "N",
-                         "RDMA device port (default: 1)", "TP2", &tp_rdma_port);
-    llm_parser.AddOption("", "--tp-gid-index", "N",
-                         "RDMA GID index (default: 0 on InfiniBand, the "
-                         "port's RoCE v2 GID on RoCE)",
-                         "TP2", &tp_gid_index);
+    AddTpServeOptions(llm_parser, tp_opts);
     llm_parser.AddFlag("", "--enable-yarn",
                        "Flash-Next: YaRN for --context above the native "
                        "262144; each session stays native until it holds more "
@@ -1977,100 +1900,10 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: --model <PATH> is required\n";
       return 2;
     }
-    if (tp_world_size != 1 && tp_world_size != 2) {
-      std::cerr << "Error: --tp-world-size must be 1 or 2\n";
-      return 2;
+    server::TextTpConfig tp_config;
+    if (int tp_exit = 1; !PrepareTpConfig(tp_opts, &tp_config, &tp_exit)) {
+      return tp_exit;
     }
-    if (tp_world_size == 1 && tp_rank != 0) {
-      std::cerr << "Error: single-rank TP requires --tp-rank 0\n";
-      return 2;
-    }
-    if (tp_rank >= tp_world_size) {
-      std::cerr << "Error: --tp-rank must be less than --tp-world-size\n";
-      return 2;
-    }
-    if (tp_world_size == 2 && (tp_rank == 1 && tp_bootstrap_host.empty())) {
-      std::cerr << "Error: rank one requires --tp-bootstrap-host\n";
-      return 2;
-    }
-    if (tp_bootstrap_port == 0 || tp_bootstrap_port > 65535 ||
-        tp_control_port == 0 || tp_control_port > 65535 ||
-        tp_bootstrap_port == tp_control_port ||
-        tp_device >
-            static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
-        tp_rdma_port == 0 ||
-        tp_rdma_port > std::numeric_limits<std::uint8_t>::max() ||
-        tp_gid_index < -1 ||
-        tp_gid_index > std::numeric_limits<std::uint8_t>::max()) {
-      std::cerr << "Error: invalid TP2 network/device options\n";
-      return 2;
-    }
-    if (tp_world_size == 2 &&
-        (tp_control_token.empty() || tp_control_token.size() > 4096)) {
-      std::cerr << "Error: TP2 requires --tp-control-token\n";
-      return 2;
-    }
-
-    server::TextTpConfig tp_config{
-        .rank = tp_rank,
-        .world_size = tp_world_size,
-        .hip_device = tp_device,
-        .auth_token = tp_control_token,
-        .control_port = static_cast<std::uint16_t>(tp_control_port),
-        .bootstrap_host = tp_bootstrap_host,
-        .bootstrap_port = static_cast<std::uint16_t>(tp_bootstrap_port),
-        .rdma_device = tp_rdma_device,
-        .rdma_port = tp_rdma_port,
-        .gid_index = tp_gid_index < 0
-                         ? std::nullopt
-                         : std::optional<std::uint32_t>(
-                               static_cast<std::uint32_t>(tp_gid_index)),
-    };
-    std::shared_ptr<server::TpControlChannel> tp_control;
-#if defined(GUFO_HAS_TP2_CONTROL)
-    if (tp_world_size == 2 && tp_rank == 1) {
-      // Rank 1 serves nothing and keeps nothing worth saving: stop at once on
-      // SIGINT or SIGTERM, also while loading. As a container's PID 1 it
-      // would otherwise ignore them.
-      struct sigaction stop{};
-      stop.sa_handler = [](int) { std::_Exit(0); };
-      ::sigemptyset(&stop.sa_mask);
-      (void)::sigaction(SIGTERM, &stop, nullptr);
-      (void)::sigaction(SIGINT, &stop, nullptr);
-    }
-#endif
-    if (tp_world_size == 2) {
-#ifdef GUFO_ENABLE_TP2_RDMA
-      std::string tp_error;
-      tp_control =
-          tp_rank == 0
-              ? server::TpControlChannel::Listen(
-                    static_cast<std::uint16_t>(tp_control_port), &tp_error)
-              : server::TpControlChannel::Connect(
-                    tp_bootstrap_host,
-                    static_cast<std::uint16_t>(tp_control_port), &tp_error);
-      if (!tp_control) {
-        std::cerr << "Error creating TP2 worker control channel: " << tp_error
-                  << '\n';
-        return 1;
-      }
-      // The ranks pair before each loads its model. A peer that exits during
-      // the load restarts into a new pairing this rank would join only after
-      // its own load failed at the handshake; exit now so the supervisor
-      // restarts this rank into the peer's next bootstrap window.
-      tp_control->WatchPeerUntilHandshake([](const std::string& reason) {
-        server::Logger::Error(
-            "tp", "event=tp_peer_lost phase=load action=exit reason=" + reason);
-        std::cerr.flush();
-        std::fflush(nullptr);
-        std::_Exit(1);
-      });
-#else
-      std::cerr << "Error: this build has no TP2 RDMA support\n";
-      return 2;
-#endif
-    }
-    tp_config.control = tp_control;
     std::string err;
     ModelLoadLog load_log("text", model);
     server::TextSpeculativeConfig loaded_speculative = speculative_config;
@@ -2085,33 +1918,11 @@ int RunServe(std::span<const char* const> args) {
     // so supervisors see a loading server rather than a refused connection.
     // A TP2 worker (rank 1) never serves HTTP.
     std::optional<server::LoadingResponder> loading;
-    if (tp_world_size != 2 || tp_rank != 1) {
+    if (!tp_opts.IsRankOne()) {
       loading.emplace(host, port);
     }
-#if defined(GUFO_HAS_TP2_CONTROL)
-    // Rank 1 recovers its disk mirror after the model loads, one header read
-    // per stored half, and rank 0's first request waits for that. Read them
-    // into the page cache during the load instead; the thread stops and joins
-    // once the load returns.
-    std::jthread tp_store_warm;
-    if (tp_world_size == 2 && tp_rank == 1 && !cache_disk_directory.empty() &&
-        cache_disk_bytes != 0) {
-      tp_store_warm = std::jthread(
-          [directory = cache_disk_directory](const std::stop_token& stop) {
-            const auto start = std::chrono::steady_clock::now();
-            const auto files = server::TpPeerStore::WarmDisk(directory, stop);
-            server::Logger::Info(
-                "tp",
-                "event=tp_peer_store_warmed files=" + std::to_string(files) +
-                    " elapsed_ms=" +
-                    std::to_string(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start)
-                            .count()) +
-                    (stop.stop_requested() ? " stopped=1" : ""));
-          });
-    }
-#endif
+    TpPeerStoreWarmer tp_store_warm(tp_opts, cache_disk_directory,
+                                    cache_disk_bytes);
     const bool load_ok = backend->load(
         model, &err, max_context, session_count,
         server::TextSchedulerPolicy{
@@ -2164,9 +1975,7 @@ int RunServe(std::span<const char* const> args) {
     if (loading) {
       loading->stop();
     }
-#if defined(GUFO_HAS_TP2_CONTROL)
-    tp_store_warm = {};
-#endif
+    tp_store_warm.Stop();
     if (!load_ok) {
       std::cerr << "Error loading model '" << model << "': " << err << "\n";
       return 1;
@@ -2229,27 +2038,11 @@ int RunServe(std::span<const char* const> args) {
         " disk_cache=" + (cache_disk_directory.empty() ? "off" : "enabled") +
         served_names,
         provider_uses_hip);
-#if defined(ENGINE_ENABLE_HIP)
-    if (tp_world_size == 2 && tp_rank == 1) {
-      std::string worker_error;
-      if (!backend->run_worker(&worker_error)) {
-        // As rank 0 does on a lost pair, skip teardown: it could wait on an
-        // exchange the peer never ends.
-        server::Logger::Error("server",
-                              "event=tp_worker_failed reason=" + worker_error);
-        // Rank 0's disk entries may refer to halves still being written; the
-        // writes touch only local files, so they cannot hang on the peer.
-        if (!backend->flush_tp_store(std::chrono::seconds(5))) {
-          server::Logger::Warn("tp", "event=tp_peer_store_flush_incomplete");
-        }
-        std::cerr.flush();
-        std::fflush(nullptr);
-        std::_Exit(1);
-      }
-      return 0;
+    if (int worker_exit = 0;
+        RunTpWorkerIfRankOne(tp_opts, *backend, &worker_exit)) {
+      return worker_exit;
     }
-#endif
-    tp_rank_zero = tp_world_size == 2;
+    tp_rank_zero = tp_opts.IsTp();
   }
 
   // run() joins every request thread, so no hook call outlives it.
@@ -2272,29 +2065,7 @@ int RunServe(std::span<const char* const> args) {
     std::cerr << "Error starting HTTP server: " << err << "\n";
     return 1;
   }
-  // Rank 0 of a TP2 pair whose peer or link is gone fails every request, so
-  // it exits for a supervisor to restart both ranks; rank 1 exits on its own.
-  // Requests that already failed get a moment to deliver their errors. The
-  // exit skips teardown, which could wait on an exchange the peer never ends.
-  std::atomic<bool> serving{true};
-  std::thread pair_watch;
-  if (tp_rank_zero) {
-    pair_watch = std::thread([&serving, backend] {
-      while (serving.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        const auto failure = backend->tp_failure();
-        if (failure.empty()) {
-          continue;
-        }
-        server::Logger::Error(
-            "server", "event=tp_pair_lost action=exit reason=" + failure);
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        std::cerr.flush();
-        std::fflush(nullptr);
-        std::_Exit(1);
-      }
-    });
-  }
+  TpPairWatch pair_watch(tp_rank_zero ? backend : nullptr);
   // Releasing model state on a lost device crashes; the kernel reclaims it.
   // The backend is checked as well: an external SIGTERM can stop the server
   // after the scheduler records the loss but before a request fires the hook.
@@ -2303,19 +2074,14 @@ int RunServe(std::span<const char* const> args) {
       ::_exit(kDeviceLostExitStatus);
     }
   };
-  const auto finish_pair_watch = [&] {
-    serving.store(false, std::memory_order_release);
-    if (pair_watch.joinable())
-      pair_watch.join();
-  };
   try {
     server.run(/*handle_signals=*/true);
   } catch (...) {
-    finish_pair_watch();
+    pair_watch.Stop();
     exit_if_device_lost();
     throw;
   }
-  finish_pair_watch();
+  pair_watch.Stop();
   exit_if_device_lost();
   return 0;
 }
