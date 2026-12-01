@@ -3904,51 +3904,6 @@ __global__ void AddRowsBroadcastKernel(const float* addend, float* residual,
   }
 }
 
-// Every thread's copies reach the system scope before its block is counted;
-// the last block to finish publishes `value`, so the host that reads it also
-// sees the whole partial.
-__global__ void StagePartialKernel(const float* __restrict__ partial,
-                                   float* __restrict__ send, std::size_t count,
-                                   std::uint32_t* arrivals,
-                                   std::uint64_t* ready, std::uint64_t value) {
-  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  const std::size_t first =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t vectors = count / 4;
-  for (std::size_t i = first; i < vectors; i += stride) {
-    reinterpret_cast<float4*>(send)[i] =
-        reinterpret_cast<const float4*>(partial)[i];
-  }
-  for (std::size_t i = vectors * 4 + first; i < count; i += stride) {
-    send[i] = partial[i];
-  }
-  __threadfence_system();
-  __syncthreads();
-  if (threadIdx.x == 0 && __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                                                 __HIP_MEMORY_SCOPE_SYSTEM) +
-                                  1 ==
-                              gridDim.x) {
-    __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
-    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
-  }
-}
-
-__global__ void WaitValueKernel(const std::uint64_t* flag, std::uint64_t value,
-                                std::uint64_t ticks, std::uint32_t* timed_out) {
-  const std::uint64_t start = wall_clock64();
-  while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) <
-         value) {
-    if (wall_clock64() - start > ticks) {
-      __hip_atomic_store(timed_out, 1u, __ATOMIC_RELAXED,
-                         __HIP_MEMORY_SCOPE_SYSTEM);
-      return;
-    }
-    __builtin_amdgcn_s_sleep(1);
-  }
-}
-
 /// MtpAddEmbeddingKernel in 16-byte pieces over grid (tokens, chunks of
 /// kThreads): the same one add per element. `hidden4` is hidden / 4.
 __global__ void MtpAddEmbeddingVec4Kernel(const float4* embedding,
@@ -4029,41 +3984,6 @@ __global__ void ArgmaxFinishKernel(const float* logits,
     out[t] =
         isnan(logits[static_cast<std::size_t>(t) * vocab]) ? 0 : best.index;
   }
-}
-
-__global__ void SplitArgmaxPartKernel(const float* logits,
-                                      const ArgmaxCandidate* partial,
-                                      float* exchange, std::uint32_t width,
-                                      std::uint32_t first, std::uint32_t part) {
-  __shared__ ArgmaxCandidate shared[kThreads / 32];
-  ArgmaxCandidate best{-INFINITY, INT32_MAX};
-  if (threadIdx.x < kArgmaxParts) {
-    best = partial[threadIdx.x];
-  }
-  best = ArgmaxBlock(best, shared);
-  for (std::uint32_t i = threadIdx.x; i < width; i += kThreads) {
-    exchange[i] = 0.0F;
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    if (part == 0 && isnan(logits[0])) {
-      best = {INFINITY, 0};
-    } else if (best.index != INT32_MAX) {
-      best.index += static_cast<std::int32_t>(first);
-    } else {
-      best.index = (1 << 24) - 1;  // No candidate; above every vocab index.
-    }
-    // Vocabulary indices are below 2^24, so the float carries them exactly.
-    exchange[2 * part] = best.value;
-    exchange[2 * part + 1] = static_cast<float>(best.index);
-  }
-}
-
-__global__ void SplitArgmaxFinishKernel(const float* exchange,
-                                        std::int32_t* out) {
-  const ArgmaxCandidate a{exchange[0], static_cast<std::int32_t>(exchange[1])};
-  const ArgmaxCandidate b{exchange[2], static_cast<std::int32_t>(exchange[3])};
-  out[0] = BetterCandidate(a, b).index;
 }
 
 __device__ __forceinline__ PenaltyArgmaxCandidate
@@ -10338,23 +10258,6 @@ void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                      base, alt, row, dst, width);
 }
 
-void StagePartial(const float* partial, float* send, std::size_t count,
-                  std::uint32_t* arrivals, std::uint64_t* ready,
-                  std::uint64_t value, hipStream_t stream) {
-  const std::size_t threads = std::max<std::size_t>(1, count / 4);
-  const auto blocks = static_cast<unsigned>(
-      std::min<std::size_t>(1024, (threads + kThreads - 1) / kThreads));
-  hipLaunchKernelGGL(StagePartialKernel, dim3(blocks), dim3(kThreads), 0,
-                     stream, partial, send, count, arrivals, ready, value);
-}
-
-void WaitValue(const std::uint64_t* flag, std::uint64_t value,
-               std::uint64_t ticks, std::uint32_t* timed_out,
-               hipStream_t stream) {
-  hipLaunchKernelGGL(WaitValueKernel, dim3(1), dim3(1), 0, stream, flag, value,
-                     ticks, timed_out);
-}
-
 void AddRowsBroadcast(const float* embedding, float* residual,
                       std::uint32_t n_tokens, std::uint32_t hidden,
                       std::uint32_t streams, hipStream_t stream) {
@@ -10427,22 +10330,6 @@ void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
                      dim3(kThreads), 0, stream, logits, scratch, vocab);
   hipLaunchKernelGGL(ArgmaxFinishKernel, dim3(n_tokens), dim3(kThreads), 0,
                      stream, logits, scratch, out, vocab);
-}
-
-void SplitArgmaxPart(const float* logits, ArgmaxCandidate* scratch,
-                     float* exchange, std::uint32_t width, std::uint32_t count,
-                     std::uint32_t first, std::uint32_t part,
-                     hipStream_t stream) {
-  hipLaunchKernelGGL(ArgmaxPartialKernel, dim3(kArgmaxParts, 1), dim3(kThreads),
-                     0, stream, logits, scratch, count);
-  hipLaunchKernelGGL(SplitArgmaxPartKernel, dim3(1), dim3(kThreads), 0, stream,
-                     logits, scratch, exchange, width, first, part);
-}
-
-void SplitArgmaxFinish(const float* exchange, std::int32_t* out,
-                       hipStream_t stream) {
-  hipLaunchKernelGGL(SplitArgmaxFinishKernel, dim3(1), dim3(1), 0, stream,
-                     exchange, out);
 }
 
 void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
