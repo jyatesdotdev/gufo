@@ -1364,7 +1364,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (!e->stages_->Attach({e->stage_scratch_, bytes, e->stream_, limits},
                             error_msg))
       return nullptr;
-    e->prompt_layer_hook_ = (e->stages_->Hooks() & fn::kPromptLayers) != 0;
+    const std::uint32_t hooks = e->stages_->Hooks();
+    e->prompt_layer_hook_ = (hooks & fn::kPromptLayers) != 0;
+    e->allow_decode_graphs_ = (hooks & fn::kNoDecodeGraphs) == 0;
+    e->allow_decode_overlap_ = (hooks & fn::kNoDecodeOverlap) == 0;
+    e->reduce_output_hook_ = (hooks & fn::kReduceOutputs) != 0;
     if (e->prompt_layer_hook_)
       e->prompt_layers_ = layers;
   }
@@ -1591,7 +1595,7 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // A TP rank's MoE ends in a sum with the peer, which needs a bound
   // operation scope, and each rank would time its own layout. TP2 keeps the
   // serial decode dispatch it was qualified with.
-  if (options_.all_reduce)
+  if (options_.all_reduce || !allow_decode_overlap_)
     return true;
   const auto& layers = model_->layers();
   // Only Q8_0 shared experts overlap (see Moe).
@@ -3245,8 +3249,15 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                                GdnCheckpoint checkpoint) const {
   const ext::qwen::flash_next::LinearAttentionArgs args{
       s, n_tokens, speculative, projections_ready, project_output, checkpoint};
-  return stages_->LinearAttention(StageCtx(&l, n_tokens, error_msg), args, x,
-                                  out);
+  if (!stages_->LinearAttention(StageCtx(&l, n_tokens, error_msg), args, x,
+                                out))
+    return false;
+  if (reduce_output_hook_ && project_output && &l != &model_->mtp()) {
+    return stages_->ReduceOutput(
+        StageCtx(&l, n_tokens, error_msg), out, n_tokens, config().hidden_size,
+        ext::qwen::flash_next::StageOutputKind::kMixer);
+  }
+  return true;
 }
 
 bool Executor::DefaultLinearAttention(const DeviceLayer& l,
@@ -3435,7 +3446,14 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                                   projections_ready,
                                                   project_output,
                                                   checkpoints};
-  return stages_->Attention(StageCtx(&l, n_tokens, error_msg), args, x, out);
+  if (!stages_->Attention(StageCtx(&l, n_tokens, error_msg), args, x, out))
+    return false;
+  if (reduce_output_hook_ && project_output && &l != &model_->mtp()) {
+    return stages_->ReduceOutput(
+        StageCtx(&l, n_tokens, error_msg), out, n_tokens, config().hidden_size,
+        ext::qwen::flash_next::StageOutputKind::kMixer);
+  }
+  return true;
 }
 
 bool Executor::DefaultAttention(
@@ -3776,17 +3794,27 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
        s_.rows_slot, s_.routed_tiles}};
   // An override that forked the shared expert and failed still leaves the
   // main stream joined (the default joins before it returns).
-  struct JoinGuard {
-    const Executor* executor;
-    ~JoinGuard() { (void)executor->JoinSide(nullptr); }
-  } join_guard{this};
-  if (!stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out))
+  {
+    struct JoinGuard {
+      const Executor* executor;
+      ~JoinGuard() { (void)executor->JoinSide(nullptr); }
+    } join_guard{this};
+    if (!stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out))
+      return false;
+  }
+  if (reduce &&
+      !AllReduce(last_only ? out + static_cast<std::size_t>(n_tokens - 1) *
+                                       c.hidden_size
+                           : out,
+                 last_only ? 1 : n_tokens, error_msg)) {
     return false;
-  return !reduce ||
-         AllReduce(last_only ? out + static_cast<std::size_t>(n_tokens - 1) *
-                                         c.hidden_size
-                             : out,
-                   last_only ? 1 : n_tokens, error_msg);
+  }
+  if (reduce_output_hook_ && &l != &model_->mtp()) {
+    return stages_->ReduceOutput(StageCtx(&l, n_tokens, error_msg), out,
+                                 n_tokens, c.hidden_size,
+                                 ext::qwen::flash_next::StageOutputKind::kMoe);
+  }
+  return true;
 }
 
 bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
@@ -4159,7 +4187,8 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here. Distributed TP
     // must materialize the epilogue before its output all-reduce.
-    moe_pending_ = out == s_.block_out && model_->tp_world_size() == 1;
+    moe_pending_ = !reduce_output_hook_ && out == s_.block_out &&
+                   model_->tp_world_size() == 1;
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -4170,7 +4199,7 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
                     s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
                     used, c.hidden_size, stream_);
-  } else if (moe_defer_ok_ && out == s_.block_out &&
+  } else if (!reduce_output_hook_ && moe_defer_ok_ && out == s_.block_out &&
              used <= kFusedMoeEpilogueSlots) {
     // The combine that follows computes it inside the next fused mixer
     // (Combine), or launches it there.
@@ -4320,7 +4349,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    bool synchronize) const {
   // Host-driven communication is not graph-safe yet. Keep the distributed
   // path eager until the communicator has an explicit capture protocol.
-  if (model_->tp_world_size() > 1) {
+  if (!allow_decode_graphs_ || model_->tp_world_size() > 1) {
     graph = false;
   }
   // Every pass (and so every capture) ends with its weight prefetches joined.
