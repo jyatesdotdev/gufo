@@ -855,7 +855,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     source.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
   view.snapshots_ = source.snapshots_;
   view.snapshot_lineage_ = source.snapshot_lineage_;
-  // This rank's heads: all of them on one host, half under TP2.
+// This rank's heads: all of them on one host, half under TP2.
   const MixerHeads& heads = trunk_heads();
   const auto conv =
       std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels();
@@ -2089,7 +2089,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp = attention(model_->mtp().heads.AttentionKvDim() * sizeof(__half));
+    layout.mtp =
+        attention(model_->mtp().heads.AttentionKvDim() * sizeof(__half));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows =
@@ -2275,8 +2276,8 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   const auto* mtp_rope = s.vision_input_.rope();
   if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0)
     RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
-                 c.num_kv_heads, c.head_dim, c.rotary_dim, 1, c.rope_theta,
-                 mtp_rope, from, to, stream_);
+                 model_->mtp().heads.attn_kv, c.head_dim, c.rotary_dim, 1,
+                 c.rope_theta, mtp_rope, from, to, stream_);
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
@@ -3660,7 +3661,7 @@ bool Executor::DefaultAttention(
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
                                 dense_rows, pos, heads.attn, heads.attn_kv,
                                 heads.attn_dim, c.compress_ratio, stream_,
-                                false));
+                                last));
   };
   if (checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens) {
     // Sparse tiles compact the union of their queries' selected keys.
@@ -5238,12 +5239,12 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     return true;
   }
   if (keep < n) {
+    const MixerHeads& heads = model_->trunk_heads();
     const std::size_t conv_elems =
         static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
-        model_->trunk_heads().SsmConvChannels();
-    const std::size_t state_elems = GdnRollbackRowFloats(
-        0, model_->trunk_heads().ssm_k, model_->trunk_heads().ssm_v,
-        model_->trunk_heads().ssm_dim);
+        heads.SsmConvChannels();
+    const std::size_t state_elems =
+        GdnRollbackRowFloats(0, heads.ssm_k, heads.ssm_v, heads.ssm_dim);
     // A wide verification (ForwardWide) ran consecutive segments of at most
     // eight rows. Cut back within the segment holding the last kept row;
     // keeping a whole segment restores the next one's starting state.
@@ -5303,8 +5304,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       }
       batched =
           fits && conv_elems <= UINT32_MAX &&
-          RestoreGdnLayers(batch, local, model_->trunk_heads().ssm_k,
-                           model_->trunk_heads().ssm_v,
+          RestoreGdnLayers(batch, local, heads.ssm_k, heads.ssm_v,
                            static_cast<std::uint32_t>(conv_elems), stream_);
       if (batched && !Check(hipGetLastError(), "state rollback", error_msg))
         return false;
@@ -5328,8 +5328,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
       }
       const auto& state_rows = rows ? rows->state[il] : l.state_snapshots;
       const auto& conv_rows = rows ? rows->conv[il] : l.conv_snapshots;
-      RestoreGdnState(l.state, state_rows, local, model_->trunk_heads().ssm_k,
-                      model_->trunk_heads().ssm_v, stream_);
+      RestoreGdnState(l.state, state_rows, local, heads.ssm_k, heads.ssm_v,
+                      stream_);
       if (!Check(hipGetLastError(), "state rollback", error_msg) ||
           !Check(hipMemcpyAsync(l.conv_state, conv_rows.rows[slot],
                                 conv_elems * sizeof(float),
@@ -6546,15 +6546,16 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // Known trunk rows replace the predictor residual on the next forward.
     // Only K/V and pooled indexer keys survive this catch-up. Slice the
     // packed Q/gate/K/V weight without copying or changing its arithmetic.
+    const MixerHeads& heads = l.heads;
     auto kv = l.attn_qkv;
     const TensorRef layout{.type = kv.type, .cols = kv.cols};
     kv.data = static_cast<std::uint8_t*>(kv.data) +
-              std::size_t{2} * c.AttentionQDim() * layout.RowBytes();
-    kv.rows = 2 * c.AttentionKvDim();
+              std::size_t{2} * heads.AttentionQDim() * layout.RowBytes();
+    kv.rows = 2 * heads.AttentionKvDim();
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
-                          c.num_kv_heads, c.head_dim, c.rotary_dim,
+                          heads.attn_kv, heads.attn_dim, c.rotary_dim,
                           &session.control_->mtp_position, c.rope_theta,
                           c.rms_eps, stream_, attn.rope, false, yarn_)) {
       AssignError(error_msg, "MTP cache projection failed");

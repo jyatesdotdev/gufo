@@ -205,6 +205,13 @@ struct DeviceModelTestAccess {
     m->config_ = c;
     // One host: every trunk layer and the draft block compute all heads.
     const MixerHeads all = MixerHeads::All(c);
+    if (all.SsmKeyDim() != c.SsmKeyDim() ||
+        all.SsmValueDim() != c.SsmValueDim() ||
+        all.SsmConvChannels() != c.SsmConvChannels() ||
+        all.AttentionQDim() != c.AttentionQDim() ||
+        all.AttentionKvDim() != c.AttentionKvDim()) {
+      throw std::runtime_error("MixerHeads::All does not match Config");
+    }
     m->trunk_heads_ = all;
     m->token_embd_ = b.Q8(c.vocab_size, c.hidden_size, 1, 0.05F);
     m->output_ = b.Q8(c.vocab_size, c.hidden_size);
