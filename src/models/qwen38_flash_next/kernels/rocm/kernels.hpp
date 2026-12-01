@@ -820,6 +820,13 @@ void WaitValue(const std::uint64_t* flag, std::uint64_t value,
                std::uint64_t ticks, std::uint32_t* timed_out,
                hipStream_t stream);
 
+/// Interleaves `rows` rows of `[0, half)` and `[half, 2 * half)` logits from
+/// rank 0 (`local` or `peer`) and rank 1 (`peer` or `local`) into `dst`
+/// (`[rows][2 * half]`).
+void AssembleSplitLogits(const float* local, const float* peer, float* dst,
+                         std::uint32_t rows, std::uint32_t half,
+                         std::uint32_t rank, hipStream_t stream);
+
 inline constexpr std::uint32_t kArgmaxParts = 64;
 struct ArgmaxCandidate {
   float value;

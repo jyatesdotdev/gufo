@@ -349,6 +349,13 @@ public:
     /// callback is required only when DeviceModel carries world_size > 1.
     std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
         all_reduce;
+    /// Exchanges `rows` rows of rank-local half-vocabulary logits (`[rows][half]`
+    /// packed at the start of `data`) and writes full `[rows][2 * half]` logits
+    /// into `data`. Optional; unset keeps full unsplit LM-head scoring.
+    std::function<bool(float*, std::uint32_t, std::uint32_t, hipStream_t,
+                       std::string*)>
+        gather_halves;
+    std::size_t max_exchange_bytes{0};
     /// The same sum, split. When set, a prefill chunk holds two trunk
     /// batches that run a layer apart, so each batch's exchange overlaps the
     /// other's computation (see PrefillChunk).
@@ -382,6 +389,12 @@ public:
   /// The overlapped form of TwoRankAllReduce.
   [[nodiscard]] static SplitReduce TwoRankSplitReduce(
       std::shared_ptr<Communicator> communicator, std::uint32_t hidden);
+  /// Exchanges rank-local half-vocabulary logits (`[rows][half]` at `data`)
+  /// and assembles full `[rows][2 * half]` logits in `data`.
+  [[nodiscard]] static std::function<
+      bool(float*, std::uint32_t, std::uint32_t, hipStream_t, std::string*)>
+  TwoRankGatherHalves(std::shared_ptr<Communicator> communicator,
+                      std::uint32_t rank);
 
   ~Executor();
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
@@ -993,6 +1006,10 @@ private:
   /// rank's output is still its partial.
   bool MoePart(std::uint32_t il, std::uint32_t n_tokens, bool reduce,
                std::string* error_msg) const;
+  /// Scores `rows` rows of `model_->output()` on `x` into `dst` (`[rows][V]`),
+  /// splitting vocabulary rows across TP=2 ranks when gather_halves is set.
+  bool ScoreOutput(const float* x, float* dst, std::uint32_t rows, bool batch,
+                   std::string* error_msg) const;
   /// The layer's final combine; returns whether it also normed the residual
   /// for the next mixer.
   bool LayerBack(std::uint32_t il, std::uint32_t n_tokens) const;

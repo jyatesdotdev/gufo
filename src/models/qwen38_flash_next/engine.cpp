@@ -267,6 +267,9 @@ std::shared_ptr<Model> Model::Load(
         rocm::Executor::TwoRankReduceStatus(options.communicator);
     exec.split_reduce =
         rocm::Executor::TwoRankSplitReduce(options.communicator, c.hidden_size);
+    exec.gather_halves = rocm::Executor::TwoRankGatherHalves(
+        options.communicator, m->device_->tp_rank());
+    exec.max_exchange_bytes = options.communicator->MaxPartialBytes();
   }
   exec.moe_observer = options.moe_observer;
   exec.max_context = options.max_context;

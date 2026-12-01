@@ -155,6 +155,44 @@ __global__ void SplitArgmaxFinishKernel(const float* exchange,
   out[0] = BetterCandidate(a, b).index;
 }
 
+__global__ void AssembleSplitLogitsVec4Kernel(const float4* __restrict__ left,
+                                             const float4* __restrict__ right,
+                                             float4* __restrict__ dst,
+                                             std::uint32_t rows,
+                                             std::uint32_t half4) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= half4) {
+    return;
+  }
+  const std::uint32_t r = blockIdx.y;
+  if (r >= rows) {
+    return;
+  }
+  const std::size_t src_off = static_cast<std::size_t>(r) * half4 + i;
+  const std::size_t dst_off = static_cast<std::size_t>(r) * 2 * half4 + i;
+  dst[dst_off] = left[src_off];
+  dst[dst_off + half4] = right[src_off];
+}
+
+__global__ void AssembleSplitLogitsKernel(const float* __restrict__ left,
+                                          const float* __restrict__ right,
+                                          float* __restrict__ dst,
+                                          std::uint32_t rows,
+                                          std::uint32_t half) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= half) {
+    return;
+  }
+  const std::uint32_t r = blockIdx.y;
+  if (r >= rows) {
+    return;
+  }
+  const std::size_t src_off = static_cast<std::size_t>(r) * half + i;
+  const std::size_t dst_off = static_cast<std::size_t>(r) * 2 * half + i;
+  dst[dst_off] = left[src_off];
+  dst[dst_off + half] = right[src_off];
+}
+
 }  // namespace
 
 void StagePartial(const float* partial, float* send, std::size_t count,
@@ -172,6 +210,29 @@ void WaitValue(const std::uint64_t* flag, std::uint64_t value,
                hipStream_t stream) {
   hipLaunchKernelGGL(WaitValueKernel, dim3(1), dim3(1), 0, stream, flag, value,
                      ticks, timed_out);
+}
+
+void AssembleSplitLogits(const float* local, const float* peer, float* dst,
+                         std::uint32_t rows, std::uint32_t half,
+                         std::uint32_t rank, hipStream_t stream) {
+  if (rows == 0 || half == 0) {
+    return;
+  }
+  const float* left = rank == 0 ? local : peer;
+  const float* right = rank == 0 ? peer : local;
+  if (half % 4 == 0) {
+    const std::uint32_t half4 = half / 4;
+    const unsigned blocks = (half4 + kThreads - 1) / kThreads;
+    hipLaunchKernelGGL(
+        AssembleSplitLogitsVec4Kernel, dim3(blocks, rows), dim3(kThreads), 0,
+        stream, reinterpret_cast<const float4*>(left),
+        reinterpret_cast<const float4*>(right), reinterpret_cast<float4*>(dst),
+        rows, half4);
+    return;
+  }
+  const unsigned blocks = (half + kThreads - 1) / kThreads;
+  hipLaunchKernelGGL(AssembleSplitLogitsKernel, dim3(blocks, rows),
+                     dim3(kThreads), 0, stream, left, right, dst, rows, half);
 }
 
 void SplitArgmaxPart(const float* logits, ArgmaxCandidate* scratch,

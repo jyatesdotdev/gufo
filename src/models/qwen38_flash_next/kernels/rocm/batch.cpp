@@ -1456,7 +1456,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     UseScratch(base);
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&
-           DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
+           ScoreOutput(base.mixed, batch_logits_, rows, true, error);
   };
   bool ok = false;
   try {

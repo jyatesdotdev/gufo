@@ -81,6 +81,67 @@ Executor::SplitReduce Executor::TwoRankSplitReduce(
   return reduce;
 }
 
+std::function<bool(float*, std::uint32_t, std::uint32_t, hipStream_t,
+                   std::string*)>
+Executor::TwoRankGatherHalves(std::shared_ptr<Communicator> communicator,
+                              std::uint32_t rank) {
+  return [communicator = std::move(communicator), rank](
+             float* data, std::uint32_t rows, std::uint32_t half,
+             hipStream_t stream, std::string* error) {
+    const std::size_t count = std::size_t{rows} * half;
+    const std::size_t bytes = count * sizeof(float);
+    Communicator::QueuedPartial queued;
+    if (!communicator->QueuePartial(bytes, &queued, error)) {
+      return false;
+    }
+    StagePartial(data, queued.send, count, queued.arrivals, queued.ready,
+                 queued.value, stream);
+    WaitValue(queued.arrived, queued.value, queued.wait_ticks, queued.timed_out,
+              stream);
+    AssembleSplitLogits(queued.send, queued.peer, data, rows, half, rank,
+                        stream);
+    return true;
+  };
+}
+
+bool Executor::ScoreOutput(const float* x, float* dst, std::uint32_t rows,
+                           bool batch, std::string* error_msg) const {
+  const DeviceTensor& output = model_->output();
+  if (rows == 0 || model_->tp_world_size() != 2 || !options_.gather_halves ||
+      output.format_state != nullptr || output.type != GgmlType::kQ8_0 ||
+      output.cols % 32 != 0 || output.rows % 2 != 0) {
+    return batch ? DenseBatch(output, x, dst, rows, error_msg)
+                 : Dense(output, x, dst, rows, error_msg);
+  }
+  const std::uint32_t half = output.rows / 2;
+  const std::size_t half_bytes = std::size_t{half} * sizeof(float);
+  if (options_.max_exchange_bytes < half_bytes) {
+    return batch ? DenseBatch(output, x, dst, rows, error_msg)
+                 : Dense(output, x, dst, rows, error_msg);
+  }
+  const std::uint32_t max_chunk = static_cast<std::uint32_t>(
+      std::min<std::size_t>(rows, options_.max_exchange_bytes / half_bytes));
+  const std::uint32_t rank = model_->tp_rank();
+  DeviceTensor part = output;
+  part.rows = half;
+  part.data = static_cast<std::uint8_t*>(output.data) +
+              std::size_t{rank} * half * (output.cols / 32) * 34;
+  for (std::uint32_t off = 0; off < rows;) {
+    const std::uint32_t chunk = std::min(rows - off, max_chunk);
+    const float* x_chunk = x + std::size_t{off} * output.cols;
+    float* dst_chunk = dst + std::size_t{off} * output.rows;
+    const bool dense_ok =
+        batch ? DenseBatch(part, x_chunk, dst_chunk, chunk, error_msg)
+              : Dense(part, x_chunk, dst_chunk, chunk, error_msg);
+    if (!dense_ok || !options_.gather_halves(dst_chunk, chunk, half, stream_,
+                                             error_msg)) {
+      return false;
+    }
+    off += chunk;
+  }
+  return true;
+}
+
 bool Executor::AllReduce(float* data, std::size_t rows, std::string* error_msg,
                          bool observe) const {
   if (model_->tp_world_size() == 1) {
@@ -331,7 +392,7 @@ bool Executor::ForwardPair(Session& session,
     const std::size_t skip = static_cast<std::size_t>(n_b - n_logits);
     if (!HcMix(model_->hc_head(), s_.res + skip * hc_dim, false, s_.mixed,
                nullptr, n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg) ||
+        !ScoreOutput(s_.mixed, s_.logits, n_logits, false, error_msg) ||
         (logits != nullptr &&
          !Check(hipMemcpyAsync(logits_host_, s_.logits,
                                static_cast<std::size_t>(n_logits) *
