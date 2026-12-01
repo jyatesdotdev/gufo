@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "gufo/ext/text.hpp"
-#include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #if defined(GUFO_HAS_TP2_CONTROL)
@@ -28,6 +27,7 @@
 #include "src/cli/serve/tp_executor.hpp"
 #endif
 #include "src/core/gguf_reader.hpp"
+#include "src/core/logging/logging.hpp"
 
 namespace gufo::server {
 

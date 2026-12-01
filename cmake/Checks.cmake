@@ -32,7 +32,7 @@ set(gufo_pr_targets
   text_generation_scheduler_test layered_prefill_conformance_test
   component_text_cache_test text_model_runner_test
   bench_cli_test prompt_cli_test text_cli_dispatch_test eval_http_client_test
-  eval_http_client_parity
+  http_client_parity model_download_driver
   extension_diagnostics_test rerank_api_test
   # BEGIN GENERATED MODEL PR TARGETS
   deepseek_v4_flash_continuation_identity_test ds4_chat_template_test ds4_cli_test
@@ -54,8 +54,8 @@ if(NOT WIN32)
   list(APPEND gufo_pr_targets tp_control_test tp_executor_test tp_peer_store_test)
 endif()
 set(gufo_pr_tests ${gufo_pr_targets})
-list(REMOVE_ITEM gufo_pr_tests text_cli_dispatch_test eval_http_client_parity)
-list(APPEND gufo_pr_tests eval_http_client_parity_test)
+list(REMOVE_ITEM gufo_pr_tests text_cli_dispatch_test http_client_parity model_download_driver)
+list(APPEND gufo_pr_tests http_client_parity_test http_client_golden_test)
 list(APPEND gufo_pr_tests text_cli_dispatch_prompt text_cli_dispatch_chat text_cli_dispatch_bench)
 # One test per generation parse corpus file.
 list(REMOVE_ITEM gufo_pr_tests generation_parse_test)
@@ -84,7 +84,7 @@ list(APPEND gufo_pr_tests
   cache_growth_test prune_caches_test
   generate_infrastructure_test extension_distribution_test
   check_extension_isolation_test extension_isolation_report
-  extension_core_model_includes_gate extension_serving_boundary_gate
+  extension_layer_rules_gate
   extension_family_graph_gate extension_metadata_test
   check_target_graph_test extension_link_graph_gate
   extension_discovery_test extension_api_policy_test extension_api_surface

@@ -351,7 +351,6 @@
               pkgsSys.python3
               pkgsSys.findutils
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -476,7 +475,6 @@
               pkgsSys.git
               (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
               pkgsSys.icu
-              pkgsSys.curl
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
@@ -857,6 +855,8 @@
               pkgs.${system}.sox
               pkgs.${system}.rocmPackages.gfx1151.rocprofiler-sdk
               pkgs.${system}.sqlite
+              # The test presets diff Gufo's hashes against OpenSSL.
+              pkgs.${system}.openssl
               # Debugging and repository work. The test presets build
               # RelWithDebInfo with assertions, and contributors commit with
               pkgs.${system}.gdb

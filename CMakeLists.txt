@@ -65,7 +65,6 @@ if (NOT WIN32)
 endif()
 find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_package(Threads REQUIRED)
-find_package(CURL REQUIRED)
 if (WIN32)
   # Windows has no system pkg-config; locate the pkgconf tool vcpkg installs.
   # .pc files resolve via CMAKE_PREFIX_PATH, which the vcpkg toolchain already
@@ -428,8 +427,7 @@ add_library(gufo_core STATIC
 )
 target_include_directories(gufo_core PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
-  Threads::Threads gufo_json gufo_safetensors gufo_rust PkgConfig::WEBP
-  CURL::libcurl)
+  Threads::Threads gufo_json gufo_safetensors gufo_rust PkgConfig::WEBP)
 
 # Family libraries come before the model that needs them; they may depend on
 # gufo_core and on each other, never on a model directory.
@@ -482,7 +480,7 @@ else()
   target_link_libraries(gufo_ext_cache INTERFACE $<LINK_ONLY:gufo_cache>)
 endif()
 
-# Card 08 (RFC step 5): the model, comparison and eval tiers that used to be
+# The model, comparison and eval tiers that used to be
 # object files of gufo_core are separate targets now. They are added here,
 # after the warning/sanitizer block, so their sources keep the compile
 # environment they had inside gufo_core.
@@ -514,7 +512,7 @@ target_link_libraries(gufo_tp_control PUBLIC gufo_core Threads::Threads)
 target_link_libraries(gufo_tp_control PRIVATE OpenSSL::Crypto)
 
 endif()
-# RFC step 6: the text-serving tier the gufo executable used to compile into
+# The text-serving tier the gufo executable used to compile into
 # itself. Scheduler, runner pool, component text cache and InferenceBackend
 # live here; queueing, retention/admission and API policy stay on this core
 # side of the boundary, while models reach execution through gufo_ext_runtime.
@@ -592,7 +590,7 @@ add_executable(gufo
   src/eval/http_client.cpp
 )
 target_link_libraries(gufo PRIVATE gufo_cache gufo_diagnostics gufo_core gufo_eval
-  gufo_llm_cli gufo_http gufo_serving CURL::libcurl)
+  gufo_llm_cli gufo_http gufo_serving)
 if (GUFO_ENABLE_TP2_RDMA)
   target_compile_definitions(gufo PRIVATE GUFO_ENABLE_TP2_RDMA=1)
 endif()
@@ -716,7 +714,7 @@ if (BUILD_TESTING)
   # Only tests that diff Gufo's hashes against OpenSSL link it.
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
-  # In-tree test support for model API tests (RFC Step 7b, Card 12).
+  # In-tree test support for model API tests.
   # Wraps HTTP and serving fixtures so tests stop reaching src/cli/ directly.
   # Excluded from production, external extensions, and installation.
   add_library(gufo_test_support STATIC tests/support/test_support.cpp
@@ -1337,21 +1335,11 @@ endfunction()
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tools/ci/check-extension-isolation.py --mode report
       --json-report "${CMAKE_CURRENT_BINARY_DIR}/extension-isolation.json")
-  add_test(NAME extension_core_model_includes_gate
+  add_test(NAME extension_layer_rules_gate
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tools/ci/check-extension-isolation.py
       --inventory "${CMAKE_CURRENT_BINARY_DIR}/extension-isolation.json"
-      --fail-on-core-model-includes)
-  add_test(NAME extension_serving_boundary_gate
-    COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/tools/ci/check-extension-isolation.py
-      --inventory "${CMAKE_CURRENT_BINARY_DIR}/extension-isolation.json"
-      --fail-on-serving-boundary)
-  add_test(NAME extension_model_core_includes_gate
-    COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/tools/ci/check-extension-isolation.py
-      --inventory "${CMAKE_CURRENT_BINARY_DIR}/extension-isolation.json"
-      --fail-on-model-core-includes)
+      --fail-on-layer-rules)
   add_test(NAME extension_family_graph_gate
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tools/ci/check-extension-isolation.py
@@ -1366,8 +1354,7 @@ endfunction()
   # gate is selected with -R. Gates keep separate names and failure output.
   set_tests_properties(extension_isolation_report PROPERTIES
     FIXTURES_SETUP gufo_extension_inventory)
-  set_tests_properties(extension_core_model_includes_gate
-    extension_serving_boundary_gate extension_model_core_includes_gate
+  set_tests_properties(extension_layer_rules_gate
     extension_family_graph_gate extension_target_ownership_gate PROPERTIES
     FIXTURES_REQUIRED gufo_extension_inventory)
   set_tests_properties(check_extension_isolation_test PROPERTIES
@@ -1376,9 +1363,8 @@ endfunction()
   # running four tests at once. The gates only read its inventory.
   set_tests_properties(extension_isolation_report PROPERTIES
     LABELS "cpu;repository" TIMEOUT 120)
-  set_tests_properties(extension_core_model_includes_gate
-    extension_family_graph_gate extension_model_core_includes_gate
-    extension_serving_boundary_gate extension_target_ownership_gate
+  set_tests_properties(extension_layer_rules_gate
+    extension_family_graph_gate extension_target_ownership_gate
     PROPERTIES LABELS "cpu;repository" TIMEOUT 30)
 
   add_test(NAME npu_decoder_plan_test
@@ -1886,21 +1872,34 @@ endfunction()
   set_tests_properties(eval_http_client_test PROPERTIES LABELS "cpu;quality;eval;http")
   endif()
 
-  # The Rust eval client against the frozen curl client it replaced, through
-  # local HTTP, HTTPS and proxy fixtures.
-  add_executable(eval_http_client_parity
-    tests/quality/eval_http_client_parity.cpp
-    tests/quality/eval_http_client_reference.cpp
-    src/eval/http_client.cpp src/core/crypto/sha256.cpp)
-  target_include_directories(eval_http_client_parity PRIVATE ${PROJECT_SOURCE_DIR})
-  target_link_libraries(eval_http_client_parity PRIVATE CURL::libcurl gufo_rust Threads::Threads)
-  add_test(NAME eval_http_client_parity_test
+  # The Rust HTTP client against the results of the curl clients it replaced,
+  # through local HTTP, HTTPS and proxy fixtures: eval requests and image URLs.
+  add_executable(http_client_parity
+    tests/quality/http_client_parity.cpp src/eval/http_client.cpp)
+  target_include_directories(http_client_parity PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(http_client_parity PRIVATE gufo_core Threads::Threads)
+  add_test(NAME http_client_parity_test
     COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/eval_http_client_parity.py
-      --driver $<TARGET_FILE:eval_http_client_parity>
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/http_client_parity.py
+      --driver $<TARGET_FILE:http_client_parity>
       --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tls)
-  set_tests_properties(eval_http_client_parity_test PROPERTIES
+  set_tests_properties(http_client_parity_test PROPERTIES
     LABELS "cpu;quality;eval;http")
+
+  # Model downloads and the registry download against results recorded from
+  # the curl implementation they replaced.
+  add_executable(model_download_driver tests/quality/model_download_driver.cpp
+    src/cli/model/download.cpp)
+  target_include_directories(model_download_driver PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(model_download_driver PRIVATE gufo_core Threads::Threads)
+  add_test(NAME http_client_golden_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/http_client_golden.py
+      --driver $<TARGET_FILE:model_download_driver> --gufo $<TARGET_FILE:gufo>
+      --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tls
+      --expected ${CMAKE_CURRENT_SOURCE_DIR}/tests/quality/http_client_expected.json)
+  set_tests_properties(http_client_golden_test PROPERTIES
+    LABELS "cpu;quality;http;cli")
 
   add_executable(kernel_bench_test tests/benchmarks/kernel_bench_test.cpp)
   target_link_libraries(kernel_bench_test PRIVATE gufo_kernel_bench_support)
@@ -2262,7 +2261,7 @@ endif()
 
 include(cmake/TargetGraph.cmake)
 if (BUILD_TESTING)
-  # Card 09 (RFC step 6): record the real link edges here, where every target
+  # Record the real link edges here, where every target
   # is defined, and let `extension_link_graph_gate` judge them.
   gufo_write_link_graph("${CMAKE_BINARY_DIR}/gufo-link-graph.json")
   add_test(NAME extension_link_graph_gate
