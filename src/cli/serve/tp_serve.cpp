@@ -123,14 +123,13 @@ bool PrepareTpConfig(const TpCliOptions& opts, server::TextTpConfig* out,
   if (opts.IsTp()) {
 #ifdef GUFO_ENABLE_TP2_RDMA
     std::string tp_error;
-    tp_control = opts.IsRankZero()
-                     ? server::TpControlChannel::Listen(
-                           static_cast<std::uint16_t>(opts.tp_control_port),
-                           &tp_error)
-                     : server::TpControlChannel::Connect(
-                           opts.tp_bootstrap_host,
-                           static_cast<std::uint16_t>(opts.tp_control_port),
-                           &tp_error);
+    tp_control =
+        opts.IsRankZero()
+            ? server::TpControlChannel::Listen(
+                  static_cast<std::uint16_t>(opts.tp_control_port), &tp_error)
+            : server::TpControlChannel::Connect(
+                  opts.tp_bootstrap_host,
+                  static_cast<std::uint16_t>(opts.tp_control_port), &tp_error);
     if (!tp_control) {
       std::cerr << "Error creating TP2 worker control channel: " << tp_error
                 << '\n';
@@ -160,8 +159,7 @@ bool PrepareTpConfig(const TpCliOptions& opts, server::TextTpConfig* out,
 }
 
 TpPeerStoreWarmer::TpPeerStoreWarmer(
-    const TpCliOptions& opts,
-    const std::filesystem::path& cache_disk_directory,
+    const TpCliOptions& opts, const std::filesystem::path& cache_disk_directory,
     std::size_t cache_disk_bytes) {
 #if defined(GUFO_HAS_TP2_CONTROL)
   // Rank 1 recovers its disk mirror after the model loads, one header read per
@@ -170,20 +168,19 @@ TpPeerStoreWarmer::TpPeerStoreWarmer(
   // load returns.
   if (opts.IsRankOne() && !cache_disk_directory.empty() &&
       cache_disk_bytes != 0) {
-    thread_ = std::jthread(
-        [directory = cache_disk_directory](const std::stop_token& stop) {
-          const auto start = std::chrono::steady_clock::now();
-          const auto files = server::TpPeerStore::WarmDisk(directory, stop);
-          server::Logger::Info(
-              "tp",
-              "event=tp_peer_store_warmed files=" + std::to_string(files) +
-                  " elapsed_ms=" +
-                  std::to_string(
-                      std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - start)
-                          .count()) +
-                  (stop.stop_requested() ? " stopped=1" : ""));
-        });
+    thread_ = std::jthread([directory = cache_disk_directory](
+                               const std::stop_token& stop) {
+      const auto start = std::chrono::steady_clock::now();
+      const auto files = server::TpPeerStore::WarmDisk(directory, stop);
+      server::Logger::Info(
+          "tp", "event=tp_peer_store_warmed files=" + std::to_string(files) +
+                    " elapsed_ms=" +
+                    std::to_string(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count()) +
+                    (stop.stop_requested() ? " stopped=1" : ""));
+    });
   }
 #else
   (void)opts;
@@ -192,7 +189,9 @@ TpPeerStoreWarmer::TpPeerStoreWarmer(
 #endif
 }
 
-TpPeerStoreWarmer::~TpPeerStoreWarmer() { Stop(); }
+TpPeerStoreWarmer::~TpPeerStoreWarmer() {
+  Stop();
+}
 
 void TpPeerStoreWarmer::Stop() {
 #if defined(GUFO_HAS_TP2_CONTROL)
@@ -255,7 +254,9 @@ TpPairWatch::TpPairWatch(std::shared_ptr<server::InferenceBackend> backend) {
   });
 }
 
-TpPairWatch::~TpPairWatch() { Stop(); }
+TpPairWatch::~TpPairWatch() {
+  Stop();
+}
 
 void TpPairWatch::Stop() {
   serving_.store(false, std::memory_order_release);

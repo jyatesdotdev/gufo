@@ -1,5 +1,3 @@
-#include "src/models/qwen38_flash_next/kernels/rocm/device_model_detail.hpp"
-
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -8,6 +6,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "src/models/qwen38_flash_next/kernels/rocm/device_model_detail.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm::detail {
 
@@ -402,8 +402,9 @@ void Uploader::SplitAttention(const LayerWeights& l, DeviceLayer& d) {
                            {&l.attn_k, kv_first * dim, kv_local * dim},
                            {&l.attn_v, kv_first * dim, kv_local * dim}},
                           false);
-  d.attn_out = CopyColumns(l.attn_out, static_cast<std::uint32_t>(q_first * dim),
-                           static_cast<std::uint32_t>(q_local * dim));
+  d.attn_out =
+      CopyColumns(l.attn_out, static_cast<std::uint32_t>(q_first * dim),
+                  static_cast<std::uint32_t>(q_local * dim));
 }
 
 /// Splits the shared expert's intermediate dimension across ranks when

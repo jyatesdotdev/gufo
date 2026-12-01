@@ -1638,7 +1638,7 @@ TpMirroredRunner::CreateComponentCacheResourcesForSessions(
     std::size_t sessions) const {
   return WrapComponentCacheResources(
       inner_->CreateComponentCacheResourcesForSessions(ledger, ram_bytes,
-                                                         sessions));
+                                                       sessions));
 }
 
 std::unique_ptr<ComponentCacheResources>

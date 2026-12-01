@@ -168,341 +168,339 @@ DeviceTensor Uploader::Copy(const TensorRef& t) {
   if (t.empty() || !ok) {
     return {};
   }
-  return CopyRange(t, 0, t.SizeBytes(),
-                   static_cast<std::uint32_t>(t.experts));
+  return CopyRange(t, 0, t.SizeBytes(), static_cast<std::uint32_t>(t.experts));
 }
 
-  /// Uploads a narrow projection the quantized tier does not cover (the
-  /// hyper-connection inject) as F32. A Q8_0 tensor is uploaded as is and
-  /// expanded once the disk pipeline drains, so it runs the F32 kernels with
-  /// its dequantized values instead of quantizing their activations. A BF16
-  /// tensor is widened exactly on the host (see HcInjectUploadFor).
-  DeviceTensor Uploader::CopyF32(const TensorRef& t) {
-    if (t.empty() || !ok || RejectFormat(t)) {
-      return {};
-    }
-    switch (HcInjectUploadFor(t.type)) {
-      case HcInjectUpload::kCopy:
-        return Copy(t);
-      case HcInjectUpload::kWidenBF16:
-        return UploadWidened(t);
-      case HcInjectUpload::kExpandQ8_0:
-        break;
-    }
-    DeviceTensor d = Copy(t);
-    const std::size_t count = t.cols * t.rows * t.experts;
-    void* f32 = nullptr;
-    if (!ok) {
-      return {};
-    }
-    if (Allocate(&f32, count * sizeof(float) + kTailMargin) != hipSuccess) {
-      FailAllocation(t.name, count * sizeof(float) + kTailMargin);
-      return {};
-    }
-    if (Measuring()) {
-      return {};
-    }
-    allocations.push_back(f32);
-    bytes += count * sizeof(float) + kTailMargin;
-    conversions.push_back({d.data, f32, count, true, t.SizeBytes()});
-    (void)hipMemsetAsync(static_cast<std::uint8_t*>(f32) + count * 4, 0,
-                         kTailMargin, nullptr);
-    d.data = f32;
-    d.type = core::GgmlType::kF32;
+/// Uploads a narrow projection the quantized tier does not cover (the
+/// hyper-connection inject) as F32. A Q8_0 tensor is uploaded as is and
+/// expanded once the disk pipeline drains, so it runs the F32 kernels with
+/// its dequantized values instead of quantizing their activations. A BF16
+/// tensor is widened exactly on the host (see HcInjectUploadFor).
+DeviceTensor Uploader::CopyF32(const TensorRef& t) {
+  if (t.empty() || !ok || RejectFormat(t)) {
+    return {};
+  }
+  switch (HcInjectUploadFor(t.type)) {
+    case HcInjectUpload::kCopy:
+      return Copy(t);
+    case HcInjectUpload::kWidenBF16:
+      return UploadWidened(t);
+    case HcInjectUpload::kExpandQ8_0:
+      break;
+  }
+  DeviceTensor d = Copy(t);
+  const std::size_t count = t.cols * t.rows * t.experts;
+  void* f32 = nullptr;
+  if (!ok) {
+    return {};
+  }
+  if (Allocate(&f32, count * sizeof(float) + kTailMargin) != hipSuccess) {
+    FailAllocation(t.name, count * sizeof(float) + kTailMargin);
+    return {};
+  }
+  if (Measuring()) {
+    return {};
+  }
+  allocations.push_back(f32);
+  bytes += count * sizeof(float) + kTailMargin;
+  conversions.push_back({d.data, f32, count, true, t.SizeBytes()});
+  (void)hipMemsetAsync(static_cast<std::uint8_t*>(f32) + count * 4, 0,
+                       kTailMargin, nullptr);
+  d.data = f32;
+  d.type = core::GgmlType::kF32;
+  return d;
+}
+
+DeviceTensor Uploader::UploadWidened(const TensorRef& t) {
+  DeviceTensor d;
+  const std::size_t count = t.cols * t.rows * t.experts;
+  void* f32 = nullptr;
+  if (Allocate(&f32, count * sizeof(float) + kTailMargin) != hipSuccess) {
+    FailAllocation(t.name, count * sizeof(float) + kTailMargin);
     return d;
   }
+  if (Measuring()) {
+    return d;
+  }
+  allocations.push_back(f32);
+  bytes += count * sizeof(float) + kTailMargin;
+  std::vector<float> host(count);
+  WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
+  if (hipMemcpy(f32, host.data(), count * sizeof(float),
+                hipMemcpyHostToDevice) != hipSuccess ||
+      hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
+                kTailMargin) != hipSuccess) {
+    Fail("upload failed for " + std::string(t.name));
+    return d;
+  }
+  d.data = f32;
+  d.type = core::GgmlType::kF32;
+  d.cols = static_cast<std::uint32_t>(t.cols);
+  d.rows = static_cast<std::uint32_t>(t.rows);
+  d.experts = static_cast<std::uint32_t>(t.experts);
+  return d;
+}
 
-  DeviceTensor Uploader::UploadWidened(const TensorRef& t) {
-    DeviceTensor d;
-    const std::size_t count = t.cols * t.rows * t.experts;
-    void* f32 = nullptr;
-    if (Allocate(&f32, count * sizeof(float) + kTailMargin) != hipSuccess) {
-      FailAllocation(t.name, count * sizeof(float) + kTailMargin);
-      return d;
+// GGUF packs [fc_embedding | fc_hidden] across each row. Split on a
+// quantization-block boundary without dequantizing or changing any weight.
+void Uploader::SplitMtpProjection(const TensorRef& t, DeviceTensor& embedding,
+                                  DeviceTensor& hidden) {
+  if (t.empty() || !ok || RejectFormat(t))
+    return;
+  const auto combined = Copy(t);
+  if (!ok || (!Measuring() && !stager.Finish(error))) {
+    Fail("MTP projection upload failed");
+    return;
+  }
+  const std::size_t row_bytes = t.SizeBytes() / t.rows / 2;
+  const std::size_t part_bytes = row_bytes * t.rows;
+  for (std::uint32_t part = 0; part < 2; ++part) {
+    auto& dst = part == 0 ? embedding : hidden;
+    dst = combined;
+    dst.cols /= 2;
+    if (Allocate(&dst.data, part_bytes + kTailMargin) != hipSuccess) {
+      Fail("MTP split projection allocation failed");
+      return;
     }
     if (Measuring()) {
-      return d;
+      continue;
     }
-    allocations.push_back(f32);
-    bytes += count * sizeof(float) + kTailMargin;
-    std::vector<float> host(count);
-    WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
-    if (hipMemcpy(f32, host.data(), count * sizeof(float),
-                  hipMemcpyHostToDevice) != hipSuccess ||
-        hipMemset(static_cast<std::uint8_t*>(f32) + count * sizeof(float), 0,
+    allocations.push_back(dst.data);
+    bytes += part_bytes + kTailMargin;
+    const auto* src =
+        static_cast<const std::uint8_t*>(combined.data) + part * row_bytes;
+    if (hipMemcpy2D(dst.data, row_bytes, src, 2 * row_bytes, row_bytes, t.rows,
+                    hipMemcpyDeviceToDevice) != hipSuccess ||
+        hipMemset(static_cast<std::uint8_t*>(dst.data) + part_bytes, 0,
                   kTailMargin) != hipSuccess) {
-      Fail("upload failed for " + std::string(t.name));
-      return d;
+      Fail("MTP split projection copy failed");
+      return;
     }
-    d.data = f32;
-    d.type = core::GgmlType::kF32;
-    d.cols = static_cast<std::uint32_t>(t.cols);
-    d.rows = static_cast<std::uint32_t>(t.rows);
-    d.experts = static_cast<std::uint32_t>(t.experts);
+  }
+  if (Measuring()) {
+    return;
+  }
+  std::erase(allocations, combined.data);
+  (void)hipFree(combined.data);
+  bytes -= t.SizeBytes() + kTailMargin;
+}
+
+/// Uploads matrices of one type stacked along rows; every input shares
+/// `cols`. An F32 stack (router logits, GDN alpha/beta: the only
+/// unquantized projections) is narrowed to F16, which the wide-batch GEMM
+/// tier runs at speed. A Q8_0 stack merges projections of one input into
+/// a single decode GEMV, unless `expand_q8` asks for the F32 stack's F16
+/// route over its dequantized values.
+DeviceTensor Uploader::Stack(std::initializer_list<const TensorRef*> parts,
+                             bool expand_q8) {
+  DeviceTensor d;
+  if (!ok) {
     return d;
   }
-
-  // GGUF packs [fc_embedding | fc_hidden] across each row. Split on a
-  // quantization-block boundary without dequantizing or changing any weight.
-  void Uploader::SplitMtpProjection(const TensorRef& t, DeviceTensor& embedding,
-                                    DeviceTensor& hidden) {
-    if (t.empty() || !ok || RejectFormat(t))
-      return;
-    const auto combined = Copy(t);
-    if (!ok || (!Measuring() && !stager.Finish(error))) {
-      Fail("MTP projection upload failed");
-      return;
-    }
-    const std::size_t row_bytes = t.SizeBytes() / t.rows / 2;
-    const std::size_t part_bytes = row_bytes * t.rows;
-    for (std::uint32_t part = 0; part < 2; ++part) {
-      auto& dst = part == 0 ? embedding : hidden;
-      dst = combined;
-      dst.cols /= 2;
-      if (Allocate(&dst.data, part_bytes + kTailMargin) != hipSuccess) {
-        Fail("MTP split projection allocation failed");
-        return;
-      }
-      if (Measuring()) {
-        continue;
-      }
-      allocations.push_back(dst.data);
-      bytes += part_bytes + kTailMargin;
-      const auto* src =
-          static_cast<const std::uint8_t*>(combined.data) + part * row_bytes;
-      if (hipMemcpy2D(dst.data, row_bytes, src, 2 * row_bytes, row_bytes,
-                      t.rows, hipMemcpyDeviceToDevice) != hipSuccess ||
-          hipMemset(static_cast<std::uint8_t*>(dst.data) + part_bytes, 0,
-                    kTailMargin) != hipSuccess) {
-        Fail("MTP split projection copy failed");
-        return;
-      }
-    }
-    if (Measuring()) {
-      return;
-    }
-    std::erase(allocations, combined.data);
-    (void)hipFree(combined.data);
-    bytes -= t.SizeBytes() + kTailMargin;
-  }
-
-  /// Uploads matrices of one type stacked along rows; every input shares
-  /// `cols`. An F32 stack (router logits, GDN alpha/beta: the only
-  /// unquantized projections) is narrowed to F16, which the wide-batch GEMM
-  /// tier runs at speed. A Q8_0 stack merges projections of one input into
-  /// a single decode GEMV, unless `expand_q8` asks for the F32 stack's F16
-  /// route over its dequantized values.
-  DeviceTensor Uploader::Stack(std::initializer_list<const TensorRef*> parts,
-                               bool expand_q8) {
-    DeviceTensor d;
-    if (!ok) {
+  std::size_t rows = 0;
+  std::size_t size = 0;
+  const core::GgmlType type = (*parts.begin())->type;
+  for (const TensorRef* t : parts) {
+    if (RejectFormat(*t))
+      return d;
+    if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
+        (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0)) {
+      Fail("stacked upload needs F32 or Q8_0 tensors of one shape");
       return d;
     }
-    std::size_t rows = 0;
-    std::size_t size = 0;
-    const core::GgmlType type = (*parts.begin())->type;
+    rows += t->rows;
+    size += t->SizeBytes();
+  }
+  void* ptr = nullptr;
+  if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+    Fail("stacked tensor allocation failed");
+    return d;
+  }
+  if (!Measuring()) {
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    std::size_t offset = 0;
     for (const TensorRef* t : parts) {
-      if (RejectFormat(*t))
-        return d;
-      if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
-          (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0)) {
-        Fail("stacked upload needs F32 or Q8_0 tensors of one shape");
+      if (!Source(*t, t->SizeBytes(),
+                  static_cast<std::uint8_t*>(ptr) + offset)) {
+        Fail("upload failed for " + std::string(t->name));
         return d;
       }
-      rows += t->rows;
-      size += t->SizeBytes();
+      offset += t->SizeBytes();
     }
-    void* ptr = nullptr;
-    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+  }
+  if (type == core::GgmlType::kQ8_0 && !expand_q8) {
+    if (Measuring()) {
+      return d;
+    }
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin,
+                         nullptr);
+    d.data = ptr;
+    d.type = type;
+    d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
+    d.rows = static_cast<std::uint32_t>(rows);
+    max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+    return d;
+  }
+  void* f32 = ptr;
+  std::size_t f32_bytes = size;
+  if (type == core::GgmlType::kQ8_0) {
+    const std::size_t elements = rows * (*parts.begin())->cols;
+    f32_bytes = elements * sizeof(float);
+    if (Allocate(&f32, f32_bytes + kTailMargin) != hipSuccess) {
       Fail("stacked tensor allocation failed");
       return d;
     }
     if (!Measuring()) {
-      allocations.push_back(ptr);
-      bytes += size + kTailMargin;
-      std::size_t offset = 0;
-      for (const TensorRef* t : parts) {
-        if (!Source(*t, t->SizeBytes(),
-                    static_cast<std::uint8_t*>(ptr) + offset)) {
-          Fail("upload failed for " + std::string(t->name));
-          return d;
-        }
-        offset += t->SizeBytes();
-      }
+      allocations.push_back(f32);
+      bytes += f32_bytes + kTailMargin;
+      conversions.push_back({ptr, f32, elements, true, size});
     }
-    if (type == core::GgmlType::kQ8_0 && !expand_q8) {
-      if (Measuring()) {
-        return d;
-      }
-      (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
-                           kTailMargin, nullptr);
-      d.data = ptr;
-      d.type = type;
-      d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
-      d.rows = static_cast<std::uint32_t>(rows);
-      max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
-      return d;
-    }
-    void* f32 = ptr;
-    std::size_t f32_bytes = size;
-    if (type == core::GgmlType::kQ8_0) {
-      const std::size_t elements = rows * (*parts.begin())->cols;
-      f32_bytes = elements * sizeof(float);
-      if (Allocate(&f32, f32_bytes + kTailMargin) != hipSuccess) {
-        Fail("stacked tensor allocation failed");
-        return d;
-      }
-      if (!Measuring()) {
-        allocations.push_back(f32);
-        bytes += f32_bytes + kTailMargin;
-        conversions.push_back({ptr, f32, elements, true, size});
-      }
-    }
-    const std::size_t count = f32_bytes / sizeof(float);
-    void* half = nullptr;
-    if (Allocate(&half, count * sizeof(std::uint16_t) + kTailMargin) !=
-        hipSuccess) {
-      Fail("stacked tensor allocation failed");
-      return d;
-    }
-    if (Measuring()) {
-      return d;
-    }
-    allocations.push_back(half);
-    bytes += count * sizeof(std::uint16_t) + kTailMargin;
-    // Keep the small F32 stacks until the disk pipeline drains. Converting
-    // each router immediately would serialize every layer's uploads.
-    conversions.push_back({f32, half, count, false, f32_bytes});
-    (void)hipMemsetAsync(static_cast<std::uint8_t*>(half) + count * 2, 0,
-                         kTailMargin, nullptr);
-    d.data = half;
-    d.type = core::GgmlType::kF16;
-    d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
-    d.rows = static_cast<std::uint32_t>(rows);
-    max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
+  }
+  const std::size_t count = f32_bytes / sizeof(float);
+  void* half = nullptr;
+  if (Allocate(&half, count * sizeof(std::uint16_t) + kTailMargin) !=
+      hipSuccess) {
+    Fail("stacked tensor allocation failed");
     return d;
   }
-
-  DeviceMixer Uploader::Mixer(const HcMixer& m) {
-    return {Copy(m.norm), Copy(m.down), Copy(m.up), CopyF32(m.inject)};
+  if (Measuring()) {
+    return d;
   }
+  allocations.push_back(half);
+  bytes += count * sizeof(std::uint16_t) + kTailMargin;
+  // Keep the small F32 stacks until the disk pipeline drains. Converting
+  // each router immediately would serialize every layer's uploads.
+  conversions.push_back({f32, half, count, false, f32_bytes});
+  (void)hipMemsetAsync(static_cast<std::uint8_t*>(half) + count * 2, 0,
+                       kTailMargin, nullptr);
+  d.data = half;
+  d.type = core::GgmlType::kF16;
+  d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
+  d.rows = static_cast<std::uint32_t>(rows);
+  max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
+  return d;
+}
 
-  /// `heads` are the layer's heads on this rank; fewer than all split its
-  /// GDN or attention block.
-  DeviceLayer Uploader::Layer(const LayerWeights& l, const MixerHeads& heads,
-                              bool split) {
-    DeviceLayer d;
-    d.linear = l.linear;
-    d.heads = heads;
-    d.mixer_split = split;
-    d.hc_attn = Mixer(l.hc_attn);
-    d.hc_ffn = Mixer(l.hc_ffn);
-    // Projections of one input are stacked into one Q8_0 GEMV where the
-    // quantization allows; otherwise they stay separate.
-    const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
-      for (const TensorRef* t : parts) {
-        if (t->empty() || t->format_state != nullptr ||
-            t->type != core::GgmlType::kQ8_0 ||
-            t->cols != (*parts.begin())->cols) {
-          return false;
-        }
+DeviceMixer Uploader::Mixer(const HcMixer& m) {
+  return {Copy(m.norm), Copy(m.down), Copy(m.up), CopyF32(m.inject)};
+}
+
+/// `heads` are the layer's heads on this rank; fewer than all split its
+/// GDN or attention block.
+DeviceLayer Uploader::Layer(const LayerWeights& l, const MixerHeads& heads,
+                            bool split) {
+  DeviceLayer d;
+  d.linear = l.linear;
+  d.heads = heads;
+  d.mixer_split = split;
+  d.hc_attn = Mixer(l.hc_attn);
+  d.hc_ffn = Mixer(l.hc_ffn);
+  // Projections of one input are stacked into one Q8_0 GEMV where the
+  // quantization allows; otherwise they stay separate.
+  const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
+    for (const TensorRef* t : parts) {
+      if (t->empty() || t->format_state != nullptr ||
+          t->type != core::GgmlType::kQ8_0 ||
+          t->cols != (*parts.begin())->cols) {
+        return false;
       }
-      return true;
-    };
-    if (split && l.linear) {
-      SplitLinear(l, d);
-    } else if (split) {
-      SplitAttention(l, d);
-    } else {
-      if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
-        d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
-      } else {
-        d.ssm_qkv = Projection(l.ssm_qkv);
-        d.ssm_gate = Projection(l.ssm_gate);
-      }
-      d.ssm_conv1d = Copy(l.ssm_conv1d);
-      if (l.linear) {
-        d.ssm_alpha_beta = Stack({&l.ssm_alpha, &l.ssm_beta}, true);
-      }
-      d.ssm_dt = Copy(l.ssm_dt);
-      d.ssm_a = Copy(l.ssm_a);
-      d.ssm_norm = Copy(l.ssm_norm);
-      d.ssm_out = Projection(l.ssm_out);
-      if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
-        d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
-      } else {
-        d.attn_q = Projection(l.attn_q);
-        d.attn_k = Projection(l.attn_k);
-        d.attn_v = Projection(l.attn_v);
-      }
-      d.attn_out = Projection(l.attn_out);
     }
-    d.attn_q_norm = Copy(l.attn_q_norm);
-    d.attn_k_norm = Copy(l.attn_k_norm);
-    d.indexer_q = Projection(l.indexer_q);
-    d.indexer_k = Projection(l.indexer_k);
-    d.indexer_q_norm = Copy(l.indexer_q_norm);
-    d.indexer_k_norm = Copy(l.indexer_k_norm);
-    d.ple_key = Copy(l.ple_key);
-    d.ple_value = Copy(l.ple_value);
-    d.ple_norm_key = Copy(l.ple_norm_key);
-    d.ple_norm_query = Copy(l.ple_norm_query);
-    d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
-    d.router = Stack({&l.router, &l.shexp_gate_inp});
-    constexpr flash_next::UploadHint kShared{.beside_routed_experts = true};
-    if (partition != nullptr && partition->distributed()) {
-      d.ffn_gate_exps = CopyExpertRows(l.ffn_gate_exps);
-      d.ffn_up_exps = CopyExpertRows(l.ffn_up_exps);
-      d.ffn_down_exps = CopyExpertColumns(l.ffn_down_exps);
-      if (!SplitSharedExpert(l, d)) {
-        d.shexp_gate = Projection(l.shexp_gate, kShared);
-        d.shexp_up = Projection(l.shexp_up, kShared);
-        d.shexp_down = Projection(l.shexp_down, kShared);
-      }
+    return true;
+  };
+  if (split && l.linear) {
+    SplitLinear(l, d);
+  } else if (split) {
+    SplitAttention(l, d);
+  } else {
+    if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
+      d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
     } else {
-      d.ffn_gate_exps = Projection(l.ffn_gate_exps);
-      d.ffn_up_exps = Projection(l.ffn_up_exps);
-      d.ffn_down_exps = Projection(l.ffn_down_exps);
+      d.ssm_qkv = Projection(l.ssm_qkv);
+      d.ssm_gate = Projection(l.ssm_gate);
+    }
+    d.ssm_conv1d = Copy(l.ssm_conv1d);
+    if (l.linear) {
+      d.ssm_alpha_beta = Stack({&l.ssm_alpha, &l.ssm_beta}, true);
+    }
+    d.ssm_dt = Copy(l.ssm_dt);
+    d.ssm_a = Copy(l.ssm_a);
+    d.ssm_norm = Copy(l.ssm_norm);
+    d.ssm_out = Projection(l.ssm_out);
+    if (!l.linear && stackable({&l.attn_q, &l.attn_k, &l.attn_v})) {
+      d.attn_qkv = Stack({&l.attn_q, &l.attn_k, &l.attn_v});
+    } else {
+      d.attn_q = Projection(l.attn_q);
+      d.attn_k = Projection(l.attn_k);
+      d.attn_v = Projection(l.attn_v);
+    }
+    d.attn_out = Projection(l.attn_out);
+  }
+  d.attn_q_norm = Copy(l.attn_q_norm);
+  d.attn_k_norm = Copy(l.attn_k_norm);
+  d.indexer_q = Projection(l.indexer_q);
+  d.indexer_k = Projection(l.indexer_k);
+  d.indexer_q_norm = Copy(l.indexer_q_norm);
+  d.indexer_k_norm = Copy(l.indexer_k_norm);
+  d.ple_key = Copy(l.ple_key);
+  d.ple_value = Copy(l.ple_value);
+  d.ple_norm_key = Copy(l.ple_norm_key);
+  d.ple_norm_query = Copy(l.ple_norm_query);
+  d.ple_norm_conv = Copy(l.ple_norm_conv);
+  d.ple_conv1d = Copy(l.ple_conv1d);
+  d.router = Stack({&l.router, &l.shexp_gate_inp});
+  constexpr flash_next::UploadHint kShared{.beside_routed_experts = true};
+  if (partition != nullptr && partition->distributed()) {
+    d.ffn_gate_exps = CopyExpertRows(l.ffn_gate_exps);
+    d.ffn_up_exps = CopyExpertRows(l.ffn_up_exps);
+    d.ffn_down_exps = CopyExpertColumns(l.ffn_down_exps);
+    if (!SplitSharedExpert(l, d)) {
       d.shexp_gate = Projection(l.shexp_gate, kShared);
       d.shexp_up = Projection(l.shexp_up, kShared);
       d.shexp_down = Projection(l.shexp_down, kShared);
     }
-    d.nextn_enorm = Copy(l.nextn_enorm);
-    d.nextn_hnorm = Copy(l.nextn_hnorm);
-    SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding,
-                       d.nextn_fc_hidden);
-    if (!l.nextn_fc_embedding.empty()) {
-      d.nextn_fc_embedding = Projection(l.nextn_fc_embedding);
-      d.nextn_fc_hidden = Projection(l.nextn_fc_hidden);
-    }
-    d.nextn_head = Mixer(l.nextn_head);
-    return d;
+  } else {
+    d.ffn_gate_exps = Projection(l.ffn_gate_exps);
+    d.ffn_up_exps = Projection(l.ffn_up_exps);
+    d.ffn_down_exps = Projection(l.ffn_down_exps);
+    d.shexp_gate = Projection(l.shexp_gate, kShared);
+    d.shexp_up = Projection(l.shexp_up, kShared);
+    d.shexp_down = Projection(l.shexp_down, kShared);
   }
+  d.nextn_enorm = Copy(l.nextn_enorm);
+  d.nextn_hnorm = Copy(l.nextn_hnorm);
+  SplitMtpProjection(l.nextn_eh_proj, d.nextn_fc_embedding, d.nextn_fc_hidden);
+  if (!l.nextn_fc_embedding.empty()) {
+    d.nextn_fc_embedding = Projection(l.nextn_fc_embedding);
+    d.nextn_fc_hidden = Projection(l.nextn_fc_hidden);
+  }
+  d.nextn_head = Mixer(l.nextn_head);
+  return d;
+}
 
-  Uploaded Uploader::Model(const ModelWeights& w, const MtpWeights* mtp,
-                           std::uint32_t trunk_shards, const MixerHeads& heads,
-                           bool split) {
-    Uploaded u;
-    u.token_embd = Copy(w.token_embd);
-    u.output =
-        w.output.format_state == nullptr && w.output.data == w.token_embd.data
-            ? u.token_embd
-            : Projection(w.output);
-    u.hc_head = Mixer(w.hc_head);
-    u.layers.reserve(w.layers.size());
-    for (const auto& l : w.layers) {
-      u.layers.push_back(Layer(l, heads, split));
-      if (!ok) {
-        return u;
-      }
+Uploaded Uploader::Model(const ModelWeights& w, const MtpWeights* mtp,
+                         std::uint32_t trunk_shards, const MixerHeads& heads,
+                         bool split) {
+  Uploaded u;
+  u.token_embd = Copy(w.token_embd);
+  u.output =
+      w.output.format_state == nullptr && w.output.data == w.token_embd.data
+          ? u.token_embd
+          : Projection(w.output);
+  u.hc_head = Mixer(w.hc_head);
+  u.layers.reserve(w.layers.size());
+  for (const auto& l : w.layers) {
+    u.layers.push_back(Layer(l, heads, split));
+    if (!ok) {
+      return u;
     }
-    if (mtp != nullptr) {
-      shard_base = trunk_shards;
-      u.mtp = Layer(mtp->block, MixerHeads::All(w.config), false);
-    }
-    return u;
   }
+  if (mtp != nullptr) {
+    shard_base = trunk_shards;
+    u.mtp = Layer(mtp->block, MixerHeads::All(w.config), false);
+  }
+  return u;
+}
 
 }  // namespace detail
 

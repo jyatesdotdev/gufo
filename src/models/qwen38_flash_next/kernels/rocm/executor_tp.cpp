@@ -414,9 +414,8 @@ bool Executor::MixerPart(Session& session, std::uint32_t il,
                          l.ssm_alpha_beta.type == GgmlType::kF16 &&
                          l.ssm_alpha_beta.cols == l.ssm_in.cols;
   mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-  const bool mixed_ok =
-      HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
-            half_only);
+  const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n,
+                              error_msg, half_only);
   mix_next_ = nullptr;
   if (!mixed_ok) {
     return false;

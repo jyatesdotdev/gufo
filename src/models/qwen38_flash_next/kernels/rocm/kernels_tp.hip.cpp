@@ -1,10 +1,10 @@
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-
 #include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
@@ -105,8 +105,8 @@ __device__ ArgmaxCandidate ArgmaxBlock(ArgmaxCandidate best,
 }
 
 __global__ void SplitArgmaxPartialKernel(const float* logits,
-                                          ArgmaxCandidate* partial,
-                                          std::uint32_t vocab) {
+                                         ArgmaxCandidate* partial,
+                                         std::uint32_t vocab) {
   __shared__ ArgmaxCandidate shared[kThreads / 32];
   const float* src = logits;
   ArgmaxCandidate best{-INFINITY, INT32_MAX};

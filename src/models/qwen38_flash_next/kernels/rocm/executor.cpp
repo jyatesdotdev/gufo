@@ -855,7 +855,7 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     source.snapshot_lineage_ = std::make_shared<SnapshotLineage>();
   view.snapshots_ = source.snapshots_;
   view.snapshot_lineage_ = source.snapshot_lineage_;
-// This rank's heads: all of them on one host, half under TP2.
+  // This rank's heads: all of them on one host, half under TP2.
   const MixerHeads& heads = trunk_heads();
   const auto conv =
       std::size_t{c.ssm_conv_kernel - 1} * heads.SsmConvChannels();
@@ -1204,7 +1204,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
-  // A TP prefill pair uploads a whole `chunk` (two trunk batches) into s_.tokens.
+  // A TP prefill pair uploads a whole `chunk` (two trunk batches) into
+  // s_.tokens.
   if (chunk > Tn) {
     s.tokens = Alloc<std::int32_t>(a, chunk, error_msg);
   }
@@ -1242,8 +1243,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->counts_host_ = static_cast<std::uint32_t*>(counts);
     void* tiles = nullptr;
     if (!Check(e->host_allocations_.Allocate(
-                   &tiles, 3 * RoutedTileCapacity(slots, c) *
-                               sizeof(std::int32_t)),
+                   &tiles,
+                   3 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t)),
                "pinned routed tile map", error_msg)) {
       return nullptr;
     }
@@ -3380,19 +3381,18 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                         c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
-  if (!GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta,
-                     l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
-                     l.ssm_norm.f32(), s.conv_state, s_.conv_scratch, s_.qn,
-                     s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-                     tiled && !half_output ? s_.x_q8t : nullptr,
-                     speculative ? s.state_snapshots : RollbackRows{},
-                     speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
-                     heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel,
-                     MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps,
-                     stream_, out_half, checkpoint, half_stride,
-                     out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
-                     n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
-                     alpha_beta, PendingFor(s))) {
+  if (!GatedDeltaNet(
+          qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
+          l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
+          s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
+          tiled && !half_output ? s_.x_q8t : nullptr,
+          speculative ? s.state_snapshots : RollbackRows{},
+          speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
+          heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel,
+          MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
+          out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
+          z_ready, n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
+          alpha_beta, PendingFor(s))) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
@@ -4254,8 +4254,8 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool confidence, bool candidates, const Session* draft,
                        std::string* error_msg) const {
-  const ext::qwen::flash_next::MtpHeadArgs args{head, res, token, confidence,
-                                                candidates, draft};
+  const ext::qwen::flash_next::MtpHeadArgs args{head,       res,        token,
+                                                confidence, candidates, draft};
   return stages_->MtpHead(StageCtx(nullptr, 1, error_msg), args);
 }
 
@@ -4301,10 +4301,9 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                        hipMemcpyDeviceToHost, stream_),
         "draft token download", error_msg);
   }
-  if (!(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
-                          error_msg)
-            : Dense(output, s_.mixed, s_.logits, 1, error_msg))) {
+  if (!(draft != nullptr ? DraftLogits(*draft, s_.mixed, s_.logits,
+                                       token && !candidates, error_msg)
+                         : Dense(output, s_.mixed, s_.logits, 1, error_msg))) {
     return false;
   }
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);

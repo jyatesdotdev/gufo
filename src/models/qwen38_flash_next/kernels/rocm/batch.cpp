@@ -911,21 +911,21 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     const int gu_rc =
         reuse_q8
             ? qfn_mmq_moe_gated_vec_preq(
-                  static_cast<int>(l.ffn_gate_exps.type),
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data, base.x_q8t,
-                  base.ids, base.gate_e, l.ffn_gate_exps.rows, c.hidden_size,
-                  rows, l.ffn_gate_exps.experts, c.num_experts_used, stream_)
+                  static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
+                  l.ffn_up_exps.data, base.x_q8t, base.ids, base.gate_e,
+                  l.ffn_gate_exps.rows, c.hidden_size, rows,
+                  l.ffn_gate_exps.experts, c.num_experts_used, stream_)
             : qfn_mmq_moe_gated_vec(
-                  static_cast<int>(l.ffn_gate_exps.type),
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data, x, base.ids,
-                  base.gate_e, l.ffn_gate_exps.rows, c.hidden_size, rows,
+                  static_cast<int>(l.ffn_gate_exps.type), l.ffn_gate_exps.data,
+                  l.ffn_up_exps.data, x, base.ids, base.gate_e,
+                  l.ffn_gate_exps.rows, c.hidden_size, rows,
                   l.ffn_gate_exps.experts, c.num_experts_used, stream_);
-    if (gu_rc != 0 || qfn_mmq_moe_vec(static_cast<int>(l.ffn_down_exps.type),
-                                      l.ffn_down_exps.data, base.gate_e,
-                                      base.ids, base.down_e, c.hidden_size,
-                                      l.ffn_gate_exps.rows,
-                                      rows * c.num_experts_used,
-                                      l.ffn_down_exps.experts, 1, stream_) != 0)
+    if (gu_rc != 0 ||
+        qfn_mmq_moe_vec(static_cast<int>(l.ffn_down_exps.type),
+                        l.ffn_down_exps.data, base.gate_e, base.ids,
+                        base.down_e, c.hidden_size, l.ffn_gate_exps.rows,
+                        rows * c.num_experts_used, l.ffn_down_exps.experts, 1,
+                        stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
