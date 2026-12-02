@@ -1,6 +1,6 @@
 #include "src/models/qwen38_flash_next/distributed/tp_partition.hpp"
 
-#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/gguf_reader.hpp>
 #include <limits>
 #include <utility>
 
@@ -23,7 +23,7 @@ std::size_t SpanBytes(core::GgmlType type, std::size_t elements) {
     case core::GgmlType::kBF16:
       return elements * 2;
     default:
-      return gufo::quant::QuantizedRowBytes(type, elements);
+      return core::QuantizedRowBytes(type, elements);
   }
 }
 

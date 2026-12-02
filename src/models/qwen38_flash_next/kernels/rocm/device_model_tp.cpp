@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/gguf_reader.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,7 +56,7 @@ std::size_t Uploader::SpanBytes(core::GgmlType type, std::size_t elements) {
     case core::GgmlType::kBF16:
       return elements * 2;
     default:
-      return gufo::quant::QuantizedRowBytes(type, elements);
+      return core::QuantizedRowBytes(type, elements);
   }
 }
 
