@@ -423,7 +423,7 @@ so TP2 moved onto the component cache ([Design](#design)). This retires
 snapshot gate; captures no longer take the call mutex. Control protocol v21
 drops the snapshot and persist operations and adds begin restore, validate,
 reconcile and copy out, and the handshake no longer compares disk settings.
-`kMaxComponents` and `kMaxReferences` in `src/cache/disk.cpp` are raised for a
+`kMaxComponents` and `kMaxReferences` in `src/runtime/cache/disk.cpp` are raised for a
 pair's doubled components, the only change to the cache itself.
 
 Upstream's wide verification (`ForwardWide`) runs under TP2 with each rank's
@@ -626,3 +626,35 @@ variance), and graph-safe TP=2 HIP decode graphs + `ple_split` overlap
 (`43.21 vs 43.19` AR, `88.69 vs 88.67` MTP) — showed no net gain and were
 reverted ([EXPERIMENTS.md](EXPERIMENTS.md#tp2)), keeping the TP2 runtime path
 simple and memory-/RDMA-bound without graph-capture divergence.
+
+### Upstream `v0.39.0` integration (`ca42c176`)
+
+On December 2, 2026, upstream `v0.39.0` (`ca42c176`, on top of PRs #1559/#1560/#1561)
+was merged into the TP2 fork:
+
+- Aligned TP2 serving and test layout with `#1558`/`#1575`: moved
+  `tp_{bulk,control,executor,peer_store}.{hpp,cpp}` to `src/serving/text/` and
+  `tp_{control,executor,instruction_latency,peer_store}_test.cpp` to
+  `tests/serving/text/` (keeping `src/cli/serve/tp_serve.{hpp,cpp}` beside
+  `serve.cpp`).
+- Split `TpExecutor` out of `src/serving/text/tp_executor.cpp` into
+  `src/serving/text/tp_executor_worker.cpp` +
+  `src/serving/text/tp_executor_detail.hpp` so all TP2 units stay below the
+  `#1557` 3,000-line file cap.
+- Upgraded `TpPeerStore` (`files_` and `Live()`) to `std::unordered_map` /
+  `std::unordered_set` keyed by `cache::DiskFileHash` (`#1551`), giving $O(1)$
+  rank-1 disk-index lookups and reconciling `2,289` live files (`472,842,752`
+  bytes, `0` dropped, `6 ms` pre-warm).
+- Verified all repository CI gates (`check-format.py`, `check-source-layout.py`,
+  `check-extension-api.py`, `check-extension-isolation.py`, `check-rust-abi.py`,
+  `check-dependencies.py`, `check-target-graph.py`, `check-docs.py`), 19/19
+  CTests, bit-identical two-host `qwen38_flash_next_tp_probe` (AR & MTP) and
+  `qwen38_flash_next_tp_batched_probe --width 4` outputs, and full `bench_tp2.py`
+  qualification:
+  - Q4 (`sha256=d7990aa3478e925d` greedy match): `42.54` AR greedy, `86.32`
+    MTP greedy, `60.02` MTP sampled, `132.07` C4 MTP (`+3.1%`),
+    `1981.27 / 2106.86 / 2217.99` tok/s 4K/16K/32K prefill.
+  - Q8 (`sha256=011196ea49ecbc8b` greedy match): `38.12` AR greedy, `73.52`
+    MTP greedy, `57.77` MTP sampled, `113.88` C4 MTP,
+    `1747.43 / 1883.97 / 2053.46` tok/s 4K/16K/32K prefill; Q8 disk restore
+    `151.7 ms` (`0.767 s` wall, `16,404` cached tokens).
