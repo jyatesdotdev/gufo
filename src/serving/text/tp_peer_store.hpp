@@ -169,8 +169,8 @@ private:
     [[nodiscard]] std::size_t operator()(
         const TpDiskFile& file) const noexcept {
       const std::uint64_t hash = cache::DiskFileHash(file.second);
-      return static_cast<std::size_t>(
-          file.first ? hash ^ 0x9e3779b97f4a7c15ULL : hash);
+      return static_cast<std::size_t>(file.first ? hash ^ 0x9e3779b97f4a7c15ULL
+                                                 : hash);
     }
   };
   /// Rank 0's published files that refer to keys, and those keys.

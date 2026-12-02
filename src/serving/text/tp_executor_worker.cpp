@@ -1,6 +1,3 @@
-#include "src/serving/text/tp_executor.hpp"
-#include "src/serving/text/tp_executor_detail.hpp"
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -22,6 +19,8 @@
 #include "src/runtime/cache/disk.hpp"
 #include "src/runtime/cache/ledger.hpp"
 #include "src/runtime/logging/logging.hpp"
+#include "src/serving/text/tp_executor.hpp"
+#include "src/serving/text/tp_executor_detail.hpp"
 
 namespace gufo::server {
 using tp_detail::DigestTpContext;

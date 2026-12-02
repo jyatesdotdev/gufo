@@ -1,5 +1,4 @@
 #include "src/serving/text/tp_executor.hpp"
-#include "src/serving/text/tp_executor_detail.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +25,7 @@
 #include "src/runtime/cache/ledger.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/serving/text/response_format.hpp"
+#include "src/serving/text/tp_executor_detail.hpp"
 
 namespace gufo::server {
 namespace {
