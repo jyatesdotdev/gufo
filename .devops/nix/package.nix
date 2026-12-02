@@ -192,9 +192,9 @@ stdenv.mkDerivation ({
     rocmPackages.rocprim
     rocmPackages.rocwmma
     rocmPackages.rocblas
+    # Tests diff hashes against OpenSSL and non-Windows builds link gufo_tp_control to it.
+    openssl
   ]
-  # Only tests link OpenSSL: they diff Gufo's hashes against it.
-  ++ lib.optional checked openssl
   ++ lib.optional ((checked && hasJpegReference) || !hasRustJpeg) libjpeg
   ++ lib.optional (!hasRustPng) libpng
   ++ lib.optional (!hasRustHttp) curl

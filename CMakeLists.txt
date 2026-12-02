@@ -504,6 +504,7 @@ add_subdirectory(src/ext)
 target_link_libraries(gufo_ext_runtime PUBLIC gufo_json gufo_safetensors)
 
 if(NOT WIN32)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 add_library(gufo_tp_control STATIC src/cli/serve/tp_control.cpp
   src/cli/serve/tp_bulk.cpp)
 target_include_directories(gufo_tp_control PUBLIC ${PROJECT_SOURCE_DIR})
