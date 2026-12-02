@@ -106,11 +106,14 @@ Greedy output is identical to decoding without a draft; sampled output follows
 the same distribution.
 
 - `--speculative`: `off`, or the mode a model offers: `dflash2`
-  ([Qwen3.8 27B](models/qwen3.8-27b.md)), `mtp`
+  ([Qwen3.8 27B](models/qwen3.8-27b.md),
+  [Inkling 2 Mini](models/inkling-2-mini.md)), `mtp`
   ([Qwen3.8 Flash-Next](models/qwen3.8-flash-next.md)), `dspark`
   ([DeepSeek V4 Flash](models/deepseek-v4-flash.md),
   [Inkling 2 Mini](models/inkling-2-mini.md)).
-- `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file.
+- `--dflash-model`, `--mtp-model`, `--dspark-model`: the draft file. Without
+  `--speculative`, `--dspark-model` selects `dspark`, else `--dflash-model`
+  selects `dflash2`.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.
 
@@ -152,8 +155,8 @@ broken output, then delete the file: it holds whole conversations.
 - **Video:** `gufo serve video` and `gufo video`; see
   [MiniMax H3](models/minimax-h3.md).
 - **Reranking:** `gufo serve rerank --model DIR` scores documents against a
-  query; see [Reranking](internal/server.md#reranking). The model comes from an
-  extension, which may add its own options.
+  query; see [Qwen3-Reranker 0.6B](models/qwen3-reranker-0.6b.md). Models from
+  extensions may add their own options.
 - **Decisions:** `gufo serve decision --model PATH` answers at
   `POST /v1/systemone`, and `gufo decide --model PATH --request request.json`
   (or `--jsonl` on standard input) answers without HTTP. `--context` limits

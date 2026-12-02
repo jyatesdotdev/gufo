@@ -40,7 +40,7 @@ uses:
 | `gufo_ext_core` | GGUF reading, sampling, JSON constraints, dequantization, SHA-256, image decoding, hipBLASLt plans and, with HIP, `WeightUpload` | all |
 | `gufo_ext_cache` | The component cache and, with HIP, its transfer and host-memory helpers | all |
 | `gufo_ext_hip` | The HIP compile definitions and include paths the public HIP headers need | HIP only |
-| `gufo::qwen_family` | Experimental: the Qwen tokenizer, chat template, control tokens, draft vocabulary, vision and, with HIP, kernels behind `<gufo/ext/families/qwen/...>`. Extensions and Linux loadable modules link it too | all |
+| `gufo::qwen_family` | Experimental: the Qwen tokenizer, chat template, control tokens, draft vocabulary, vision, the Qwen3 NPU decoder and prefill and, with HIP, kernels behind `<gufo/ext/families/qwen/...>`. Extensions and Linux loadable modules link it too | all |
 | `gufo::<name>` | Another extension's export, outside this boundary with no API promise ([depend on another extension](writing-extensions.md#depend-on-another-extension)) | per export |
 
 ## Model directories
@@ -233,7 +233,7 @@ change, `DiffInstructions` turns two generated streams into patches for
 
 `npu::Q8Gemm` runs Q8_0 matrix products on the NPU for any row count, with
 the weights resident in one arena. It loads the IRON design in
-`src/core/npu/kernels/q8gemm`, which `q8gemm.py <dir>` compiles:
+`src/platform/npu/kernels/q8gemm`, which `q8gemm.py <dir>` compiles:
 
 ```cpp
 npu::Q8Gemm gemm = npu::Q8Gemm::Open(device, dir);

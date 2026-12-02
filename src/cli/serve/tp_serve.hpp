@@ -9,7 +9,7 @@
 #include <thread>
 
 #include "src/cli/arg_parser.hpp"
-#include "src/cli/serve/inference_backend.hpp"
+#include "src/serving/text/inference_backend.hpp"
 
 namespace gufo::cli {
 

@@ -18,8 +18,8 @@
 #include "src/cli/runner_cli.hpp"
 #include "src/cli/sampling_options.hpp"
 #include "src/cli/speculative_settings.hpp"
-#include "src/core/gguf_reader.hpp"
-#include "src/core/sampling.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 
 namespace gufo::cli {
 
@@ -215,8 +215,9 @@ std::optional<PromptOptions> ParseTextOptions(std::span<const char* const> args,
     return std::nullopt;
   }
 
-  if (!speculative_explicit && !opt.dspark_model_path.empty()) {
-    opt.speculative_backend = "dspark";
+  if (!speculative_explicit) {
+    opt.speculative_backend =
+        ImpliedSpeculativeBackend(opt.dflash_model_path, opt.dspark_model_path);
   }
 
   if (opt.force_cpu && !opt.speculative_backend.empty()) {

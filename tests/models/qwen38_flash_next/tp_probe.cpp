@@ -30,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #ifdef GUFO_ENABLE_TP2_RDMA
 #include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"

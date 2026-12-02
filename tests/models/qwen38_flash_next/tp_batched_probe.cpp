@@ -55,8 +55,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/sampling.hpp"
-#include "src/core/session_mode.hpp"
+#include "src/runtime/sampling/sampling.hpp"
+#include "src/runtime/model/session_mode.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"

@@ -20,7 +20,7 @@
 #include "src/cli/prompt/prompt.hpp"
 #include "src/cli/runner_cli.hpp"
 #include "src/cli/speculative_settings.hpp"
-#include "src/core/platform/os_info.hpp"
+#include "src/platform/os/os_info.hpp"
 #include "tests/fixtures/gguf_builder.hpp"
 
 namespace {
@@ -527,7 +527,12 @@ bool CheckRunnerSpeculative(std::string_view command,
        7,
        1,
        ""},
-      {{"--dflash-model", "dflash.gguf"}, Backend::kDisabled, "", 7, 1, ""},
+      {{"--dflash-model", "dflash.gguf"},
+       Backend::kDFlash,
+       "dflash.gguf",
+       7,
+       1,
+       ""},
       {{}, Backend::kDisabled, "", 7, 1, ""},
   };
   const auto matches = [](const gufo::ext::TextSpeculativeConfig& received,

@@ -10,10 +10,10 @@
 #include <stop_token>
 #include <utility>
 
-#include "src/cli/serve/tp_control.hpp"
-#include "src/core/logging/logging.hpp"
+#include "src/runtime/logging/logging.hpp"
+#include "src/serving/text/tp_control.hpp"
 #if defined(GUFO_HAS_TP2_CONTROL)
-#include "src/cli/serve/tp_peer_store.hpp"
+#include "src/serving/text/tp_peer_store.hpp"
 #endif
 
 namespace gufo::cli {

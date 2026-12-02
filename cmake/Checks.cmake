@@ -43,9 +43,11 @@ set(gufo_pr_targets
   minimax_h3_sampling_test qwen27b_continuation_identity_test qwen27b_continuation_layout_test
   qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
   qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_probe_test qwen38_flash_next_rdma_gid_test qwen38_flash_next_rope_scaling_test
-  qwen38_flash_next_runner_options_test qwen38_flash_next_tp_partition_test qwen3_asr_audio_api_test
-  qwen3_asr_config_test qwen3_asr_decode_test qwen3_tts_audio_api_test qwen3_tts_config_test
+  qwen38_flash_next_probe_test qwen38_flash_next_rdma_gid_test
+  qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test
+  qwen38_flash_next_tp_partition_test qwen3_asr_audio_api_test
+  qwen3_asr_config_test qwen3_asr_decode_test qwen3_reranker_probe_test
+  qwen3_reranker_prompt_test qwen3_tts_audio_api_test qwen3_tts_config_test
   qwen_chat_template_test qwen_image_21_lora_test qwen_image_21_test qwen_image_21_weights_test
   qwen_tokenizer_test video_api_test video_request_test
   # END GENERATED MODEL PR TARGETS
@@ -67,14 +69,16 @@ endif()
 list(REMOVE_ITEM gufo_pr_tests
   ds4_chat_template_test ds4_cli_test ds4_sampling_test inkling2_policy_test
   inkling2_probe_test inkling2_text_test qwen38_flash_next_config_test qwen38_flash_next_continuation_layout_test
-  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen38_flash_next_rdma_gid_test
-  qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test qwen38_flash_next_tp_partition_test)
+  qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test
+  qwen38_flash_next_rdma_gid_test qwen38_flash_next_rope_scaling_test
+  qwen38_flash_next_runner_options_test qwen38_flash_next_tp_partition_test
+  qwen3_reranker_probe_test qwen3_reranker_prompt_test)
 list(APPEND gufo_pr_tests
   "ds4\.template" "ds4\.cli" "ds4\.sampling" "inkling2\.policy" "inkling2\.probe"
   "inkling2\.text" "qwen38_flash_next\.config" "qwen38_flash_next\.continuation_layout"
   "qwen38_flash_next\.mtp_sampling" "qwen38_flash_next\.probe" "qwen38_flash_next\.rdma_gid"
   "qwen38_flash_next\.rope_scaling" "qwen38_flash_next\.runner_options"
-  "qwen38_flash_next\.tp_partition")
+  "qwen38_flash_next\.tp_partition" "qwen3_reranker\.probe" "qwen3_reranker\.prompt")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
   gufo_version gufo_help serve_cli_test cli_parity_test eval_http_test functional_runner_test
@@ -83,10 +87,11 @@ list(APPEND gufo_pr_tests
   npu_decoder_plan_test npu_prefill_plan_test kernel_resources_parser_test check_docs_test check_pr_title_test
   cache_growth_test prune_caches_test
   generate_infrastructure_test extension_distribution_test
-  check_extension_isolation_test extension_isolation_report
+  check_extension_isolation_test check_source_layout_test review_risk_test
+  extension_isolation_report
   extension_layer_rules_gate
   extension_family_graph_gate extension_metadata_test
-  check_target_graph_test extension_link_graph_gate
+  check_target_graph_test extension_link_graph_gate extension_sdk_layout_test
   extension_discovery_test extension_api_policy_test extension_api_surface
   extension_cli_provenance_test extension_module_cli_test
   extension_model_cli_test extension_model_locks_test)
