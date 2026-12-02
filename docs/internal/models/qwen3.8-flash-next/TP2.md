@@ -230,10 +230,13 @@ super-block type is refused at load); every rank computes all selected experts
 on its half. Each GDN layer's 16 key heads and the 48 value heads that read them
 (value head h reads key head h % 16) and each attention layer's two KV heads
 with their query heads are split, and each rank keeps only its heads' KV cache
-and recurrent state. The indexer, draft block, HC, embedding, PLE, LM head and
-vision encoder are replicated. A greedy draft scores only its rank's half of
-the Q8_0 LM head; the two halves' argmax candidates cross in one all-reduce
-row. Target rows, sampled drafts and logprobs keep the full head.
+and recurrent state. The indexer, draft block, HC, embedding, PLE, and vision encoder are
+replicated. A greedy draft scores only its rank's half of the Q8_0 LM head and
+exchanges argmax candidates in one all-reduce row (`SplitArgmaxPart`); target
+rows, prefill tails, and sampled drafts also score half of the 248,320 Q8_0 LM
+head rows per rank and assemble full logits via `ScoreOutput` /
+`TwoRankGatherHalves`. Logprobs and request-vocabulary subsets still use local
+slices or full weights when needed.
 
 **Exchange.** Each mixer block and each MoE ends in one exchange of partial
 sums, 10 KiB per decode row. A stage kernel copies the partial to host memory
@@ -589,17 +592,37 @@ with DMA-BUF device windows (`windows=gpu_send`) reached queued all-reduce p50
 latencies (`tp_batched_probe --allreduce-bench 200`) of 29.1 µs (10 KB),
 29.8 µs (20 KB), 35.3 µs (80 KB), and 753.8 µs (5 MiB). Splitting the 248K
 Q8_0 LM head (`ScoreOutput`, `TwoRankGatherHalves`, `AssembleSplitLogits`)
-for AR decode, MTP verification, prefill tail, and batched decode improved
-warm Q4 throughput on `gpu-tp2` (`UD-Q4_K_XL` + shared Q8_0 MTP) with identical
-output checksums (`sha256=d7990aa3478e925d`):
+for AR decode, MTP verification, prefill tail, sampled drafts, and batched
+decode improved both Q4 and Q8 throughput on `gpu-tp2` with identical greedy
+checksums (`sha256=d7990aa3478e925d` Q4, `011196ea49ecbc8b` Q8) and unchanged
+Q8 disk-cache restart parity (`16,404` cached tokens restored in `155.2 ms`,
+rank 1 recovered `2,289` files / `472,842,752` bytes):
 
-| Workload | Pre-split Q4 baseline | Split LM head (`ScoreOutput`) | Gain |
+### Q4 (`UD-Q4_K_XL` + shared Q8_0 MTP)
+
+| Workload | Step 4 baseline (`a8f2d9a8`) | Final `bench_tp2.py` | Warm 3-run median | Gain |
+| --- | ---: | ---: | ---: | ---: |
+| AR greedy (256 tokens) | 40.72 tok/s | 42.73 tok/s | 43.19 tok/s | +4.9% (+6.1% warm) |
+| MTP greedy (256 tokens) | 84.29 tok/s (85.45–86.01 warm) | 86.82 tok/s | 88.67 tok/s | +3.0% (+3.7% warm) |
+| MTP sampled (256 tokens) | 58.21 tok/s | 60.07 tok/s | — | +3.2% |
+| C4 MTP concurrent | 125.97 tok/s | 128.11 tok/s | 131.54 tok/s | +1.7% (+4.4% warm) |
+| Prefill 4K / 16K / 32K | 1993.13 / 2110.04 / 2225.74 | 1998.87 / 2109.60 / 2226.28 | 1989.97 / 2110.85 / — | ±0.3% |
+
+### Q8 (`Q8_0` + shared Q8_0 MTP)
+
+| Workload | Step 4 baseline (`a8f2d9a8`) | Final `bench_tp2.py` | Gain |
 | --- | ---: | ---: | ---: |
-| AR greedy (256 tokens) | 40.72 tok/s | 43.19 tok/s (median of 3) | +6.1% |
-| MTP greedy (256 tokens) | 84.29 tok/s (85.45–86.01 warm) | 88.67 tok/s (median of 3) | +3.7–5.2% |
-| C4 MTP concurrent | 125.97 tok/s | 131.54 tok/s | +4.4% |
-| Prefill 4K / 16K | 1993.13 / 2110.04 tok/s | 1989.97 / 2110.85 tok/s | ±0% |
+| AR greedy (256 tokens) | 31.05 tok/s | 38.22 tok/s | +23.1% |
+| MTP greedy (256 tokens) | 68.10 tok/s | 73.76 tok/s | +8.3% |
+| MTP sampled (256 tokens) | 54.30 tok/s | 57.91 tok/s | +6.6% |
+| C4 MTP concurrent | 104.33 tok/s | 114.26 tok/s | +9.5% |
+| Prefill 4K / 16K / 32K | 1728.42 / 1883.77 / 2053.69 | 1748.62 / 1884.99 / 2046.06 | ±1.2% |
+| Disk restore (16K, restart) | 152.2 ms (`0.720 s` wall) | 155.2 ms (`0.721 s` wall) | parity |
 
-Remaining `rocprofv3` decode targets recorded for follow-up work are
-`WaitValueKernel` + `AddRowsBroadcast` fusion (96 launches/token, 3.77 ms/token
-wait in AR) and graph-safe collective replay (~9.5% eager host idle gaps).
+Follow-up decode experiments evaluated against this baseline — fusing
+`WaitValue`+`AddRowsBroadcast` (`WaitAndAddPartial`, neutral `+0.06–0.3%`),
+standalone `decode_prefetch_` without `decode_overlap_` (`-2.2–4.1%` / higher
+variance), and graph-safe TP=2 HIP decode graphs + `ple_split` overlap
+(`43.21 vs 43.19` AR, `88.69 vs 88.67` MTP) — showed no net gain and were
+reverted ([EXPERIMENTS.md](EXPERIMENTS.md#tp2)), keeping the TP2 runtime path
+simple and memory-/RDMA-bound without graph-capture divergence.
