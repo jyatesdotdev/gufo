@@ -10,7 +10,6 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -21,6 +20,7 @@
 #include <vector>
 
 #include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/cache/disk.hpp"
 
 namespace gufo::server {
 
@@ -165,8 +165,17 @@ private:
   TpPeerStoreOptions options_;
   mutable std::mutex mutex_;
   std::unordered_map<std::uint64_t, Entry> entries_;
+  struct TpDiskFileHash {
+    [[nodiscard]] std::size_t operator()(
+        const TpDiskFile& file) const noexcept {
+      const std::uint64_t hash = cache::DiskFileHash(file.second);
+      return static_cast<std::size_t>(
+          file.first ? hash ^ 0x9e3779b97f4a7c15ULL : hash);
+    }
+  };
   /// Rank 0's published files that refer to keys, and those keys.
-  std::map<TpDiskFile, std::vector<std::uint64_t>> files_;
+  std::unordered_map<TpDiskFile, std::vector<std::uint64_t>, TpDiskFileHash>
+      files_;
   /// Appended file records; rewritten whole at startup.
   std::FILE* index_{nullptr};
   std::unordered_map<std::uint64_t, Early> early_;

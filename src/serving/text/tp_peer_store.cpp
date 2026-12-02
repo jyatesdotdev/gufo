@@ -9,11 +9,11 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #include "src/runtime/cache/disk.hpp"
@@ -494,7 +494,8 @@ void TpPeerStore::RemoveFileLocked(const TpDiskFile& file) {
 }
 
 void TpPeerStore::Live(std::span<const TpDiskFile> files) {
-  const std::set<TpDiskFile> live(files.begin(), files.end());
+  const std::unordered_set<TpDiskFile, TpDiskFileHash> live(files.begin(),
+                                                            files.end());
   const std::lock_guard<std::mutex> lock(mutex_);
   std::vector<TpDiskFile> gone;
   for (const auto& [file, keys] : files_) {
