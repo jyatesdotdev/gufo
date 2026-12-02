@@ -37,8 +37,8 @@
 #include "src/serving/text/text_generation_scheduler.hpp"
 #include "src/serving/text/tp_bulk.hpp"
 #include "src/serving/text/tp_control.hpp"
-#include "tests/cache/fake_adapter.hpp"
-#include "tests/cli/fake_cache_resources.hpp"
+#include "tests/runtime/cache/fake_adapter.hpp"
+#include "tests/serving/text/fake_cache_resources.hpp"
 
 namespace {
 
