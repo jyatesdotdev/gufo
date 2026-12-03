@@ -983,6 +983,118 @@ public:
     return true;
   }
 
+  [[nodiscard]] bool SupportsBulkTransfer() const noexcept override {
+    return true;
+  }
+
+  [[nodiscard]] bool TransferBulk(const void* send_data, std::size_t send_bytes,
+                                  bool send_is_device, void* recv_data,
+                                  std::size_t recv_bytes, bool recv_is_device,
+                                  hipStream_t stream,
+                                  std::string* error) override {
+    std::lock_guard lock(mutex_);
+    if (qp_ == nullptr || control_ == nullptr) {
+      SetError(error, "verbs communicator is not initialized");
+      return false;
+    }
+    if (poisoned_) {
+      PoisonedError(error);
+      return false;
+    }
+    if (started_ != 0 || queued_ != 0) {
+      Poison(error,
+             "verbs bulk transfer started with overlapped ones in flight");
+      return false;
+    }
+    if ((send_bytes != 0 && send_data == nullptr) ||
+        (recv_bytes != 0 && recv_data == nullptr)) {
+      Poison(error, "verbs bulk transfer buffer is invalid");
+      return false;
+    }
+    if (stream != nullptr && (send_bytes != 0 || recv_bytes != 0) &&
+        hipStreamSynchronize(stream) != hipSuccess) {
+      Poison(error, "HIP bulk transfer stream sync failed");
+      return false;
+    }
+    constexpr std::uint64_t kBulkScope = 0x475542554C4BULL;  // "GUBULK"
+    constexpr std::size_t kBulkChunkBytes = 32ULL << 20;
+    const std::size_t chunk_cap =
+        std::min(kBulkChunkBytes,
+                 (kWindowBytes - data_offset_) & ~(kGpuLengthAlign - 1));
+    std::size_t sent = 0;
+    std::size_t recvd = 0;
+    while (sent < send_bytes || recvd < recv_bytes) {
+      if (next_operation_ == std::numeric_limits<std::uint64_t>::max()) {
+        Poison(error, "verbs collective operation sequence exhausted");
+        return false;
+      }
+      const std::size_t sc = std::min(send_bytes - sent, chunk_cap);
+      const std::size_t rc = std::min(recv_bytes - recvd, chunk_cap);
+      const std::uint64_t op = next_operation_;
+      if (sc != 0) {
+        const void* src = static_cast<const std::uint8_t*>(send_data) + sent;
+        if (gpu_windows_) {
+          const hipMemcpyKind kind =
+              send_is_device ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
+          if (hipMemcpyAsync(SendWindow(op), src, sc, kind, stream) !=
+                  hipSuccess ||
+              hipStreamSynchronize(stream) != hipSuccess) {
+            Poison(error, "HIP bulk transfer staging failed");
+            return false;
+          }
+        } else {
+          std::uint8_t* dst = SendWindow(op) + data_offset_;
+          if (send_is_device) {
+            if (hipMemcpyAsync(dst, src, sc, hipMemcpyDeviceToHost, stream) !=
+                    hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+              Poison(error, "HIP bulk transfer staging failed");
+              return false;
+            }
+          } else {
+            std::memcpy(dst, src, sc);
+          }
+        }
+      }
+      std::string transfer_error;
+      if (!TransferBulkChunk(kBulkScope, op, sc, rc, &transfer_error)) {
+        Poison(error, std::move(transfer_error));
+        return false;
+      }
+      ++next_operation_;
+      if (rc != 0) {
+        void* dst = static_cast<std::uint8_t*>(recv_data) + recvd;
+        if (gpu_windows_) {
+          const hipMemcpyKind kind =
+              recv_is_device ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
+          if (hipMemcpyAsync(dst, RecvDeviceWindow(op), rc, kind, stream) !=
+                  hipSuccess ||
+              hipStreamSynchronize(stream) != hipSuccess) {
+            Poison(error, "HIP bulk transfer unstage failed");
+            return false;
+          }
+        } else {
+          const std::uint8_t* src =
+              static_cast<const std::uint8_t*>(recv_buffer_) +
+              (op % kWindows) * kWindowBytes + kDataOffset;
+          if (recv_is_device) {
+            if (hipMemcpyAsync(dst, src, rc, hipMemcpyHostToDevice, stream) !=
+                    hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+              Poison(error, "HIP bulk transfer unstage failed");
+              return false;
+            }
+          } else {
+            std::memcpy(dst, src, rc);
+          }
+        }
+      }
+      sent += sc;
+      recvd += rc;
+    }
+    return true;
+  }
+
 private:
   struct Job {
     hipEvent_t ready{nullptr};
@@ -1343,6 +1455,98 @@ private:
       return nullptr;
     }
     return reinterpret_cast<const float*>(RecvDeviceWindow(operation_id));
+  }
+
+  /// Unequal-size bulk chunk exchange used by TransferBulk.
+  [[nodiscard]] bool TransferBulkChunk(std::uint64_t scope_id,
+                                       std::uint64_t operation_id,
+                                       std::size_t send_bytes,
+                                       std::size_t recv_bytes,
+                                       std::string* error) {
+    if (gpu_windows_) {
+      while (next_window_receive_ <= operation_id + 1) {
+        if (!PostWindowReceive(next_window_receive_, error)) {
+          return false;
+        }
+        ++next_window_receive_;
+      }
+      const std::size_t send_length = (send_bytes + kGpuLengthAlign - 1) /
+                                      kGpuLengthAlign * kGpuLengthAlign;
+      const std::size_t recv_length = (recv_bytes + kGpuLengthAlign - 1) /
+                                      kGpuLengthAlign * kGpuLengthAlign;
+      ibv_sge sge{};
+      sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
+      sge.length = static_cast<std::uint32_t>(send_length);
+      sge.lkey = send_gpu_.Lkey(operation_id);
+      ibv_send_wr wr{};
+      wr.wr_id = kWriteTag | operation_id;
+      wr.sg_list = send_length != 0 ? &sge : nullptr;
+      wr.num_sge = send_length != 0 ? 1 : 0;
+      wr.send_flags = IBV_SEND_SIGNALED;
+      wr.opcode = IBV_WR_SEND_WITH_IMM;
+      wr.imm_data = htonl(ExchangeImmediate(scope_id, operation_id));
+      ibv_send_wr* bad = nullptr;
+      if (ibv_post_send(qp_, &wr, &bad) != 0) {
+        SetError(error, "ibv_post_send failed");
+        return false;
+      }
+      const ExpectedReceive expected{
+          .immediate = ExchangeImmediate(scope_id, operation_id),
+          .length = static_cast<std::uint32_t>(recv_length),
+          .window = true};
+      return WaitForExchange(operation_id, expected, error);
+    }
+    const std::size_t window = (operation_id % kWindows) * kWindowBytes;
+    const CollectiveHeader outgoing{
+        .scope_id = scope_id,
+        .operation_id = operation_id,
+        .bytes = send_bytes,
+    };
+    std::uint8_t* send = SendWindow(operation_id);
+    std::memcpy(send, &outgoing, sizeof(outgoing));
+    ibv_sge sge{};
+    sge.addr = reinterpret_cast<std::uint64_t>(send);
+    sge.length = static_cast<unsigned>(kDataOffset + send_bytes);
+    sge.lkey = send_mr_->lkey;
+    ibv_send_wr wr{};
+    wr.wr_id = kWriteTag | operation_id;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.imm_data = htonl(static_cast<std::uint32_t>(operation_id));
+    wr.wr.rdma.remote_addr = remote_recv_address_ + window;
+    wr.wr.rdma.rkey = remote_recv_rkey_;
+    ibv_send_wr* bad = nullptr;
+    if (ibv_post_send(qp_, &wr, &bad) != 0) {
+      SetError(error, "ibv_post_send failed");
+      return false;
+    }
+    if (!WaitForExchange(operation_id, ExpectedReceive{}, error)) {
+      return false;
+    }
+    CollectiveHeader incoming{};
+    std::memcpy(&incoming,
+                static_cast<const std::uint8_t*>(recv_buffer_) + window,
+                sizeof(incoming));
+    if (incoming.magic != kCollectiveMagic ||
+        incoming.version != kCollectiveVersion ||
+        incoming.scope_id != outgoing.scope_id ||
+        incoming.operation_id != outgoing.operation_id ||
+        incoming.bytes != recv_bytes) {
+      if (error != nullptr) {
+        *error = "verbs bulk identity or size mismatch: outgoing=" +
+                 std::to_string(outgoing.scope_id) + "/" +
+                 std::to_string(outgoing.operation_id) + "/" +
+                 std::to_string(outgoing.bytes) +
+                 " incoming=" + std::to_string(incoming.scope_id) + "/" +
+                 std::to_string(incoming.operation_id) + "/" +
+                 std::to_string(incoming.bytes) +
+                 " expected=" + std::to_string(recv_bytes);
+      }
+      return false;
+    }
+    return true;
   }
 
   /// Starts the thread that runs overlapped exchanges, under `mutex_`.

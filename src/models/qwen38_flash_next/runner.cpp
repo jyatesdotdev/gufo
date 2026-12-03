@@ -1135,6 +1135,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
       *error = "Failed to load Flash-Next model: " + load_error;
     return nullptr;
   }
+  if (auto tp_load = model->DescribeTpLoad(); !tp_load.empty()) {
+    server::Logger::Info("tp", tp_load);
+  }
   // The context and YaRN above were sized from native_context.
   if (native_context != 0 && model->config().context_length != native_context) {
     if (error)

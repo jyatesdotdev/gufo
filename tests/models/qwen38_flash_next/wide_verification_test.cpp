@@ -11,18 +11,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <gufo/ext/experimental/weight_upload.hpp>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/ngram.hpp"
@@ -262,6 +267,128 @@ struct DeviceModelTestAccess {
     if (hipDeviceSynchronize() != hipSuccess)
       throw std::runtime_error("synthetic model upload failed");
     return m;
+  }
+
+  static std::unique_ptr<DeviceModel> UploadShardsForTest(
+      const ModelWeights& weights, const MtpWeights* mtp,
+      std::vector<gufo::core::GgufMappedRegion> shards,
+      std::uint32_t trunk_shards, std::string* error_msg,
+      const distributed::TpPartition* partition,
+      Communicator* communicator = nullptr) {
+    return DeviceModel::UploadShards(weights, mtp, std::move(shards),
+                                     trunk_shards, nullptr, error_msg,
+                                     partition, communicator);
+  }
+
+  static void VerifyEqual(const DeviceModel& a, const DeviceModel& b) {
+    const auto eq_tensor = [](const DeviceTensor& x, const DeviceTensor& y,
+                              std::string_view label) {
+      if (x.empty() != y.empty() || x.type != y.type || x.cols != y.cols ||
+          x.rows != y.rows || x.experts != y.experts) {
+        throw std::runtime_error("tensor shape/type mismatch: " +
+                                 std::string(label));
+      }
+      if (x.empty()) {
+        return;
+      }
+      TensorRef ref;
+      ref.type = x.type;
+      ref.cols = x.cols;
+      ref.rows = x.rows;
+      ref.experts = x.experts;
+      const std::size_t n = ref.SizeBytes();
+      std::vector<std::uint8_t> hx(n), hy(n);
+      if (hipMemcpy(hx.data(), x.data, n, hipMemcpyDeviceToHost) !=
+              hipSuccess ||
+          hipMemcpy(hy.data(), y.data, n, hipMemcpyDeviceToHost) !=
+              hipSuccess) {
+        throw std::runtime_error("tensor download failed: " +
+                                 std::string(label));
+      }
+      if (std::memcmp(hx.data(), hy.data(), n) != 0) {
+        throw std::runtime_error("tensor payload mismatch: " +
+                                 std::string(label));
+      }
+    };
+    const auto eq_mixer = [&](const DeviceMixer& x, const DeviceMixer& y,
+                              std::string_view p) {
+      eq_tensor(x.norm, y.norm, std::string(p) + ".norm");
+      eq_tensor(x.down, y.down, std::string(p) + ".down");
+      eq_tensor(x.up, y.up, std::string(p) + ".up");
+      eq_tensor(x.inject, y.inject, std::string(p) + ".inject");
+    };
+    const auto eq_layer = [&](const DeviceLayer& x, const DeviceLayer& y,
+                              std::string_view p) {
+      if (x.linear != y.linear || x.mixer_split != y.mixer_split ||
+          x.shexp_split != y.shexp_split) {
+        throw std::runtime_error("layer flags mismatch: " + std::string(p));
+      }
+      eq_mixer(x.hc_attn, y.hc_attn, std::string(p) + ".hc_attn");
+      eq_mixer(x.hc_ffn, y.hc_ffn, std::string(p) + ".hc_ffn");
+      eq_tensor(x.ssm_qkv, y.ssm_qkv, std::string(p) + ".ssm_qkv");
+      eq_tensor(x.ssm_gate, y.ssm_gate, std::string(p) + ".ssm_gate");
+      eq_tensor(x.ssm_conv1d, y.ssm_conv1d, std::string(p) + ".ssm_conv1d");
+      eq_tensor(x.ssm_dt, y.ssm_dt, std::string(p) + ".ssm_dt");
+      eq_tensor(x.ssm_a, y.ssm_a, std::string(p) + ".ssm_a");
+      eq_tensor(x.ssm_norm, y.ssm_norm, std::string(p) + ".ssm_norm");
+      eq_tensor(x.ssm_out, y.ssm_out, std::string(p) + ".ssm_out");
+      eq_tensor(x.ssm_in, y.ssm_in, std::string(p) + ".ssm_in");
+      eq_tensor(x.ssm_alpha_beta, y.ssm_alpha_beta,
+                std::string(p) + ".ssm_alpha_beta");
+      eq_tensor(x.attn_q, y.attn_q, std::string(p) + ".attn_q");
+      eq_tensor(x.attn_k, y.attn_k, std::string(p) + ".attn_k");
+      eq_tensor(x.attn_v, y.attn_v, std::string(p) + ".attn_v");
+      eq_tensor(x.attn_out, y.attn_out, std::string(p) + ".attn_out");
+      eq_tensor(x.attn_q_norm, y.attn_q_norm, std::string(p) + ".attn_q_norm");
+      eq_tensor(x.attn_k_norm, y.attn_k_norm, std::string(p) + ".attn_k_norm");
+      eq_tensor(x.indexer_q, y.indexer_q, std::string(p) + ".indexer_q");
+      eq_tensor(x.indexer_k, y.indexer_k, std::string(p) + ".indexer_k");
+      eq_tensor(x.indexer_q_norm, y.indexer_q_norm,
+                std::string(p) + ".indexer_q_norm");
+      eq_tensor(x.indexer_k_norm, y.indexer_k_norm,
+                std::string(p) + ".indexer_k_norm");
+      eq_tensor(x.attn_qkv, y.attn_qkv, std::string(p) + ".attn_qkv");
+      eq_tensor(x.ple_key, y.ple_key, std::string(p) + ".ple_key");
+      eq_tensor(x.ple_value, y.ple_value, std::string(p) + ".ple_value");
+      eq_tensor(x.ple_norm_key, y.ple_norm_key,
+                std::string(p) + ".ple_norm_key");
+      eq_tensor(x.ple_norm_query, y.ple_norm_query,
+                std::string(p) + ".ple_norm_query");
+      eq_tensor(x.ple_norm_conv, y.ple_norm_conv,
+                std::string(p) + ".ple_norm_conv");
+      eq_tensor(x.ple_conv1d, y.ple_conv1d, std::string(p) + ".ple_conv1d");
+      eq_tensor(x.router, y.router, std::string(p) + ".router");
+      eq_tensor(x.ffn_gate_exps, y.ffn_gate_exps,
+                std::string(p) + ".ffn_gate_exps");
+      eq_tensor(x.ffn_up_exps, y.ffn_up_exps, std::string(p) + ".ffn_up_exps");
+      eq_tensor(x.ffn_down_exps, y.ffn_down_exps,
+                std::string(p) + ".ffn_down_exps");
+      eq_tensor(x.shexp_gate, y.shexp_gate, std::string(p) + ".shexp_gate");
+      eq_tensor(x.shexp_up, y.shexp_up, std::string(p) + ".shexp_up");
+      eq_tensor(x.shexp_down, y.shexp_down, std::string(p) + ".shexp_down");
+      eq_tensor(x.nextn_enorm, y.nextn_enorm, std::string(p) + ".nextn_enorm");
+      eq_tensor(x.nextn_hnorm, y.nextn_hnorm, std::string(p) + ".nextn_hnorm");
+      eq_tensor(x.nextn_fc_embedding, y.nextn_fc_embedding,
+                std::string(p) + ".nextn_fc_embedding");
+      eq_tensor(x.nextn_fc_hidden, y.nextn_fc_hidden,
+                std::string(p) + ".nextn_fc_hidden");
+      eq_mixer(x.nextn_head, y.nextn_head, std::string(p) + ".nextn_head");
+    };
+    if (a.resident_bytes() != b.resident_bytes() ||
+        a.max_half_cols() != b.max_half_cols() ||
+        a.max_q8_cols() != b.max_q8_cols() ||
+        a.layers().size() != b.layers().size() || a.has_mtp() != b.has_mtp()) {
+      throw std::runtime_error("DeviceModel metadata/bytes mismatch");
+    }
+    eq_tensor(a.token_embd(), b.token_embd(), "token_embd");
+    eq_tensor(a.output(), b.output(), "output");
+    eq_mixer(a.hc_head(), b.hc_head(), "hc_head");
+    for (std::size_t i = 0; i < a.layers().size(); ++i) {
+      eq_layer(a.layers()[i], b.layers()[i], "layer." + std::to_string(i));
+    }
+    if (a.has_mtp()) {
+      eq_layer(a.mtp(), b.mtp(), "mtp");
+    }
   }
 };
 
@@ -649,6 +776,524 @@ int WideChecks(const Executor& exec) {
   return failures == 0 ? 0 : 1;
 }
 
+void CheckWeightUploadCopyColumns(const std::filesystem::path& dir) {
+  constexpr std::size_t kRows = 200;
+  constexpr std::size_t kRowBytes = 1024;
+  const auto path = dir / "columns.bin";
+  std::vector<std::uint8_t> raw(kRows * kRowBytes);
+  for (std::size_t r = 0; r < kRows; ++r) {
+    for (std::size_t c = 0; c < kRowBytes; ++c) {
+      raw[r * kRowBytes + c] =
+          static_cast<std::uint8_t>((r * 37 + c * 13 + 7) & 0xFFU);
+    }
+  }
+  {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(raw.data()),
+              static_cast<std::streamsize>(raw.size()));
+    if (!out) {
+      throw std::runtime_error("column fixture write failed");
+    }
+  }
+  const auto fd = gufo::platform::OpenReadFile(path);
+  if (!gufo::platform::FileValid(fd)) {
+    throw std::runtime_error("column fixture open failed");
+  }
+  struct FdGuard {
+    gufo::platform::PlatformFile f;
+    ~FdGuard() { gufo::platform::CloseFile(f); }
+  } guard{fd};
+
+  const gufo::core::GgufMappedRegion region{raw.data(), raw.size(), fd};
+  std::string error;
+  auto stager = gufo::hip::WeightUpload::Create({&region, 1}, &error);
+  if (!stager) {
+    Throw("WeightUpload::Create", error);
+  }
+  const std::vector<gufo::hip::WeightUpload::ColumnRange> local_ranges{
+      {64, 192}, {512, 256}};
+  const std::vector<gufo::hip::WeightUpload::ColumnRange> peer_ranges{
+      {256, 256}};
+  constexpr std::size_t kLocalRow = 448;
+  constexpr std::size_t kPeerRow = 256;
+  struct DevBuf {
+    std::uint8_t* ptr{nullptr};
+    explicit DevBuf(std::size_t bytes) {
+      if (hipMalloc(reinterpret_cast<void**>(&ptr), bytes) != hipSuccess) {
+        throw std::runtime_error(
+            "hipMalloc failed in CheckWeightUploadCopyColumns");
+      }
+    }
+    ~DevBuf() {
+      if (ptr != nullptr) {
+        (void)hipFree(ptr);
+      }
+    }
+  };
+  DevBuf dev_local(kRows * kLocalRow);
+  DevBuf dev_peer(kRows * kPeerRow);
+  if (!stager->CopyColumns(0, 0, kRows, kRowBytes, local_ranges, dev_local.ptr,
+                           &error, peer_ranges, dev_peer.ptr) ||
+      !stager->Finish(&error)) {
+    Throw("WeightUpload::CopyColumns", error);
+  }
+  std::vector<std::uint8_t> host_local(kRows * kLocalRow);
+  std::vector<std::uint8_t> host_peer(kRows * kPeerRow);
+  if (hipMemcpy(host_local.data(), dev_local.ptr, host_local.size(),
+                hipMemcpyDeviceToHost) != hipSuccess ||
+      hipMemcpy(host_peer.data(), dev_peer.ptr, host_peer.size(),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    throw std::runtime_error("column result download failed");
+  }
+  for (std::size_t r = 0; r < kRows; ++r) {
+    if (std::memcmp(host_local.data() + r * kLocalRow,
+                    raw.data() + r * kRowBytes + 64, 192) != 0 ||
+        std::memcmp(host_local.data() + r * kLocalRow + 192,
+                    raw.data() + r * kRowBytes + 512, 256) != 0 ||
+        std::memcmp(host_peer.data() + r * kPeerRow,
+                    raw.data() + r * kRowBytes + 256, 256) != 0) {
+      throw std::runtime_error("CopyColumns payload mismatch at row " +
+                               std::to_string(r));
+    }
+  }
+  std::cout << "WeightUpload::CopyColumns exact\n";
+}
+
+struct MockBulkPair {
+  struct Slot {
+    bool ready{false};
+    const void* send_data{nullptr};
+    std::size_t send_bytes{0};
+    void* recv_data{nullptr};
+    std::size_t recv_bytes{0};
+    hipStream_t stream{nullptr};
+  };
+  std::mutex mu;
+  std::condition_variable cv;
+  std::array<Slot, 2> slots{};
+  std::size_t copy_done{0};
+  std::size_t round{0};
+  bool aborted{false};
+};
+
+class MockBulkCommunicator final : public rocm::Communicator {
+public:
+  MockBulkCommunicator(std::uint32_t rank, std::shared_ptr<MockBulkPair> pair)
+      : rank_(rank), pair_(std::move(pair)) {}
+
+  [[nodiscard]] std::uint32_t rank() const noexcept override { return rank_; }
+  [[nodiscard]] std::uint32_t world_size() const noexcept override { return 2; }
+  [[nodiscard]] bool BeginOperation(std::uint64_t, std::string*) override {
+    return true;
+  }
+  [[nodiscard]] bool EndOperation(std::uint64_t, std::string*) override {
+    return true;
+  }
+  [[nodiscard]] const float* ExchangePartial(const float*, std::size_t,
+                                             hipStream_t,
+                                             std::string* error) override {
+    if (error != nullptr)
+      *error = "unused";
+    return nullptr;
+  }
+  [[nodiscard]] bool StartPartial(const float*, std::size_t, hipStream_t,
+                                  std::string* error) override {
+    if (error != nullptr)
+      *error = "unused";
+    return false;
+  }
+  [[nodiscard]] const float* FinishPartial(std::size_t,
+                                           std::string* error) override {
+    if (error != nullptr)
+      *error = "unused";
+    return nullptr;
+  }
+  [[nodiscard]] bool QueuePartial(std::size_t, QueuedPartial*,
+                                  std::string* error) override {
+    if (error != nullptr)
+      *error = "unused";
+    return false;
+  }
+  [[nodiscard]] bool CheckQueued(std::string*) override { return true; }
+  [[nodiscard]] bool SupportsBulkTransfer() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool TransferBulk(const void* send_data, std::size_t send_bytes,
+                                  bool send_is_device, void* recv_data,
+                                  std::size_t recv_bytes, bool recv_is_device,
+                                  hipStream_t stream,
+                                  std::string* error) override {
+    (void)send_is_device;
+    (void)recv_is_device;
+    std::unique_lock lk(pair_->mu);
+    const std::size_t my_round = pair_->round;
+    pair_->slots[rank_] = {true,      send_data,  send_bytes,
+                           recv_data, recv_bytes, stream};
+    pair_->cv.notify_all();
+    pair_->cv.wait(lk, [&] {
+      return pair_->aborted ||
+             (pair_->slots[0].ready && pair_->slots[1].ready) ||
+             pair_->round != my_round;
+    });
+    if (pair_->aborted) {
+      if (error != nullptr)
+        *error = "aborted";
+      return false;
+    }
+    const auto& mine = pair_->slots[rank_];
+    const auto& peer = pair_->slots[1U - rank_];
+    if (mine.recv_bytes != peer.send_bytes ||
+        mine.send_bytes != peer.recv_bytes) {
+      pair_->aborted = true;
+      pair_->cv.notify_all();
+      if (error != nullptr)
+        *error = "bulk byte mismatch";
+      return false;
+    }
+    const std::size_t n = mine.recv_bytes;
+    const void* src = peer.send_data;
+    void* dst = mine.recv_data;
+    lk.unlock();
+    if (n != 0 && (hipMemcpy(dst, src, n, hipMemcpyDefault) != hipSuccess ||
+                   hipDeviceSynchronize() != hipSuccess)) {
+      lk.lock();
+      pair_->aborted = true;
+      pair_->cv.notify_all();
+      if (error != nullptr)
+        *error = "mock bulk copy failed";
+      return false;
+    }
+    lk.lock();
+    if (++pair_->copy_done == 2) {
+      pair_->slots[0].ready = false;
+      pair_->slots[1].ready = false;
+      pair_->copy_done = 0;
+      ++pair_->round;
+      pair_->cv.notify_all();
+    } else {
+      pair_->cv.wait(
+          lk, [&] { return pair_->aborted || pair_->round != my_round; });
+    }
+    return !pair_->aborted;
+  }
+
+private:
+  std::uint32_t rank_;
+  std::shared_ptr<MockBulkPair> pair_;
+};
+
+void CheckTpCooperativeUpload(const std::filesystem::path& dir) {
+  qfn::Config c = SyntheticConfig();
+  c.hidden_size = 256;
+  c.vocab_size = 64;
+  c.context_length = 256;
+  c.hc_low_rank = 64;
+  c.num_heads = 4;
+  c.num_kv_heads = 2;
+  c.head_dim = 64;
+  c.indexer_heads = 2;
+  c.indexer_head_dim = 32;
+  c.ssm_head_dim = 64;
+  c.ssm_num_k_heads = 4;
+  c.ssm_num_v_heads = 8;
+  c.ssm_inner_size = 512;
+  c.num_experts = 8;
+  c.num_experts_used = 4;
+  c.expert_ff = 512;
+  c.shared_expert_ff = 512;
+  c.ple_layer = 1;
+  c.ple_head_dim = 64;
+  c.ple_eos_token = 63;
+
+  std::vector<std::uint8_t> trunk_bytes;
+  std::vector<std::uint8_t> mtp_bytes;
+  std::vector<std::string> tensor_names;
+  tensor_names.reserve(256);
+  std::uint32_t rng = 0xC00FED1U;
+  auto next_byte = [&]() {
+    rng = rng * 1664525U + 1013904223U;
+    return static_cast<std::uint8_t>((rng >> 24) & 0xFFU);
+  };
+  auto make_tensor = [&](std::vector<std::uint8_t>& blob, std::uint32_t shard,
+                         std::string_view name, gufo::core::GgmlType type,
+                         std::uint64_t cols, std::uint64_t rows,
+                         std::uint64_t experts = 1) {
+    tensor_names.emplace_back(name);
+    qfn::TensorRef t;
+    t.name = tensor_names.back();
+    t.type = type;
+    t.cols = cols;
+    t.rows = rows;
+    t.experts = experts;
+    t.shard = shard;
+    t.file_offset = blob.size();
+    const std::size_t n = t.SizeBytes();
+    blob.resize(t.file_offset + n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (type == gufo::core::GgmlType::kF32 && (i % 4) == 3) {
+        blob[t.file_offset + i] = 0x3D;  // finite small positive floats
+      } else {
+        blob[t.file_offset + i] = next_byte();
+      }
+    }
+    return t;
+  };
+  auto make_mixer = [&](std::vector<std::uint8_t>& blob, std::uint32_t shard,
+                        const std::string& prefix,
+                        gufo::core::GgmlType inject) {
+    qfn::HcMixer m;
+    const std::uint64_t hc = c.HcDim();
+    m.norm = make_tensor(blob, shard, prefix + "_norm",
+                         gufo::core::GgmlType::kF32, hc, 1);
+    m.down = make_tensor(blob, shard, prefix + "_down",
+                         gufo::core::GgmlType::kQ8_0, hc, c.hc_low_rank);
+    m.up = make_tensor(blob, shard, prefix + "_up", gufo::core::GgmlType::kQ8_0,
+                       c.hc_low_rank, hc);
+    if (prefix.find("head") == std::string::npos) {
+      m.inject =
+          make_tensor(blob, shard, prefix + "_inject", inject, hc, c.hc_count);
+    }
+    return m;
+  };
+  auto fill_layer = [&](std::vector<std::uint8_t>& blob, std::uint32_t shard,
+                        std::uint32_t il, bool linear, bool ple, bool nextn) {
+    qfn::LayerWeights l;
+    l.linear = linear;
+    const std::string p = "blk." + std::to_string(il) + ".";
+    const auto inject = (il == 0)   ? gufo::core::GgmlType::kF32
+                        : (il == 1) ? gufo::core::GgmlType::kQ8_0
+                                    : gufo::core::GgmlType::kBF16;
+    l.hc_attn = make_mixer(blob, shard, p + "hc_attn", inject);
+    l.hc_ffn = make_mixer(blob, shard, p + "hc_ffn", inject);
+    if (linear) {
+      l.ssm_qkv =
+          make_tensor(blob, shard, p + "ssm_qkv", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.SsmConvChannels());
+      l.ssm_gate =
+          make_tensor(blob, shard, p + "ssm_gate", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.SsmValueDim());
+      l.ssm_conv1d =
+          make_tensor(blob, shard, p + "ssm_conv1d", gufo::core::GgmlType::kF32,
+                      c.ssm_conv_kernel, c.SsmConvChannels());
+      l.ssm_alpha =
+          make_tensor(blob, shard, p + "ssm_alpha", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.ssm_num_v_heads);
+      l.ssm_beta =
+          make_tensor(blob, shard, p + "ssm_beta", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.ssm_num_v_heads);
+      l.ssm_dt = make_tensor(blob, shard, p + "ssm_dt",
+                             gufo::core::GgmlType::kF32, c.ssm_num_v_heads, 1);
+      l.ssm_a = make_tensor(blob, shard, p + "ssm_a",
+                            gufo::core::GgmlType::kF32, c.ssm_num_v_heads, 1);
+      l.ssm_norm = make_tensor(blob, shard, p + "ssm_norm",
+                               gufo::core::GgmlType::kF32, c.ssm_head_dim, 1);
+      l.ssm_out =
+          make_tensor(blob, shard, p + "ssm_out", gufo::core::GgmlType::kQ8_0,
+                      c.SsmValueDim(), c.hidden_size);
+    } else {
+      l.attn_q =
+          make_tensor(blob, shard, p + "attn_q", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, 2 * c.AttentionQDim());
+      l.attn_k =
+          make_tensor(blob, shard, p + "attn_k", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.AttentionKvDim());
+      l.attn_v =
+          make_tensor(blob, shard, p + "attn_v", gufo::core::GgmlType::kQ8_0,
+                      c.hidden_size, c.AttentionKvDim());
+      l.attn_out =
+          make_tensor(blob, shard, p + "attn_out", gufo::core::GgmlType::kQ8_0,
+                      c.AttentionQDim(), c.hidden_size);
+      l.attn_q_norm = make_tensor(blob, shard, p + "attn_q_norm",
+                                  gufo::core::GgmlType::kF32, c.head_dim, 1);
+      l.attn_k_norm = make_tensor(blob, shard, p + "attn_k_norm",
+                                  gufo::core::GgmlType::kF32, c.head_dim, 1);
+      l.indexer_q =
+          make_tensor(blob, shard, p + "indexer_q", gufo::core::GgmlType::kBF16,
+                      c.hidden_size, c.indexer_heads * c.indexer_head_dim);
+      l.indexer_k =
+          make_tensor(blob, shard, p + "indexer_k", gufo::core::GgmlType::kBF16,
+                      c.hidden_size, c.indexer_head_dim);
+      l.indexer_q_norm =
+          make_tensor(blob, shard, p + "indexer_q_norm",
+                      gufo::core::GgmlType::kF32, c.indexer_head_dim, 1);
+      l.indexer_k_norm =
+          make_tensor(blob, shard, p + "indexer_k_norm",
+                      gufo::core::GgmlType::kF32, c.indexer_head_dim, 1);
+    }
+    if (ple) {
+      l.ple_key =
+          make_tensor(blob, shard, p + "ple_key", gufo::core::GgmlType::kQ8_0,
+                      c.PleEmbeddingDim(), c.HcDim());
+      l.ple_value =
+          make_tensor(blob, shard, p + "ple_value", gufo::core::GgmlType::kQ8_0,
+                      c.PleEmbeddingDim(), c.hidden_size);
+      l.ple_norm_key = make_tensor(blob, shard, p + "ple_norm_key",
+                                   gufo::core::GgmlType::kF32, c.HcDim(), 1);
+      l.ple_norm_query = make_tensor(blob, shard, p + "ple_norm_query",
+                                     gufo::core::GgmlType::kF32, c.HcDim(), 1);
+      l.ple_norm_conv = make_tensor(blob, shard, p + "ple_norm_conv",
+                                    gufo::core::GgmlType::kF32, c.HcDim(), 1);
+      l.ple_conv1d =
+          make_tensor(blob, shard, p + "ple_conv1d", gufo::core::GgmlType::kF32,
+                      c.ple_conv_kernel, c.HcDim());
+    }
+    l.router =
+        make_tensor(blob, shard, p + "router", gufo::core::GgmlType::kF32,
+                    c.hidden_size, c.num_experts);
+    const auto exp_t =
+        (il == 2) ? gufo::core::GgmlType::kQ8_0 : gufo::core::GgmlType::kQ4_K;
+    l.ffn_gate_exps = make_tensor(blob, shard, p + "gate_exps", exp_t,
+                                  c.hidden_size, c.expert_ff, c.num_experts);
+    l.ffn_up_exps = make_tensor(blob, shard, p + "up_exps", exp_t,
+                                c.hidden_size, c.expert_ff, c.num_experts);
+    l.ffn_down_exps = make_tensor(
+        blob, shard, p + "down_exps",
+        (il == 2) ? gufo::core::GgmlType::kQ8_0 : gufo::core::GgmlType::kQ5_1,
+        c.expert_ff, c.hidden_size, c.num_experts);
+    l.shexp_gate_inp =
+        make_tensor(blob, shard, p + "shexp_inp", gufo::core::GgmlType::kF32,
+                    c.hidden_size, 1);
+    l.shexp_gate =
+        make_tensor(blob, shard, p + "shexp_gate", gufo::core::GgmlType::kQ8_0,
+                    c.hidden_size, c.shared_expert_ff);
+    l.shexp_up =
+        make_tensor(blob, shard, p + "shexp_up", gufo::core::GgmlType::kQ8_0,
+                    c.hidden_size, c.shared_expert_ff);
+    l.shexp_down =
+        make_tensor(blob, shard, p + "shexp_down", gufo::core::GgmlType::kQ8_0,
+                    c.shared_expert_ff, c.hidden_size);
+    if (nextn) {
+      l.nextn_enorm = make_tensor(blob, shard, p + "nextn_enorm",
+                                  gufo::core::GgmlType::kF32, c.hidden_size, 1);
+      l.nextn_hnorm = make_tensor(blob, shard, p + "nextn_hnorm",
+                                  gufo::core::GgmlType::kF32, c.HcDim(), 1);
+      l.nextn_eh_proj =
+          make_tensor(blob, shard, p + "nextn_eh", gufo::core::GgmlType::kQ8_0,
+                      2 * c.hidden_size, c.hidden_size);
+      l.nextn_head =
+          make_mixer(blob, shard, p + "nextn_head", gufo::core::GgmlType::kF32);
+    }
+    return l;
+  };
+
+  qfn::ModelWeights w;
+  w.config = c;
+  w.token_embd =
+      make_tensor(trunk_bytes, 0, "token_embd", gufo::core::GgmlType::kQ8_0,
+                  c.hidden_size, c.vocab_size);
+  w.output = make_tensor(trunk_bytes, 0, "output", gufo::core::GgmlType::kQ8_0,
+                         c.hidden_size, c.vocab_size);
+  w.hc_head =
+      make_mixer(trunk_bytes, 0, "output_hc_head", gufo::core::GgmlType::kF32);
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    w.layers.push_back(fill_layer(trunk_bytes, 0, il, c.IsLinearLayer(il),
+                                  c.IsPleLayer(il), false));
+  }
+  qfn::MtpWeights mtp;
+  mtp.config = c;
+  mtp.block = fill_layer(mtp_bytes, 0, c.num_layers, false, false, true);
+
+  // Bind host `data` pointers (e.g. for BF16 inject widening) after vector
+  // growth stabilizes.
+  auto bind_ptr = [](std::vector<std::uint8_t>& blob, qfn::TensorRef& t) {
+    if (t.cols != 0) {
+      t.data = blob.data() + t.file_offset;
+    }
+  };
+  auto bind_layer = [&](std::vector<std::uint8_t>& blob, qfn::LayerWeights& l) {
+    for (qfn::TensorRef* t :
+         {&l.hc_attn.norm,    &l.hc_attn.down,   &l.hc_attn.up,
+          &l.hc_attn.inject,  &l.hc_ffn.norm,    &l.hc_ffn.down,
+          &l.hc_ffn.up,       &l.hc_ffn.inject,  &l.ssm_qkv,
+          &l.ssm_gate,        &l.ssm_conv1d,     &l.ssm_alpha,
+          &l.ssm_beta,        &l.ssm_dt,         &l.ssm_a,
+          &l.ssm_norm,        &l.ssm_out,        &l.attn_q,
+          &l.attn_k,          &l.attn_v,         &l.attn_out,
+          &l.attn_q_norm,     &l.attn_k_norm,    &l.indexer_q,
+          &l.indexer_k,       &l.indexer_q_norm, &l.indexer_k_norm,
+          &l.ple_key,         &l.ple_value,      &l.ple_norm_key,
+          &l.ple_norm_query,  &l.ple_norm_conv,  &l.ple_conv1d,
+          &l.router,          &l.ffn_gate_exps,  &l.ffn_up_exps,
+          &l.ffn_down_exps,   &l.shexp_gate_inp, &l.shexp_gate,
+          &l.shexp_up,        &l.shexp_down,     &l.nextn_enorm,
+          &l.nextn_hnorm,     &l.nextn_eh_proj,  &l.nextn_head.norm,
+          &l.nextn_head.down, &l.nextn_head.up}) {
+      bind_ptr(blob, *t);
+    }
+  };
+  bind_ptr(trunk_bytes, w.token_embd);
+  bind_ptr(trunk_bytes, w.output);
+  bind_ptr(trunk_bytes, w.hc_head.norm);
+  bind_ptr(trunk_bytes, w.hc_head.down);
+  bind_ptr(trunk_bytes, w.hc_head.up);
+  for (auto& l : w.layers) {
+    bind_layer(trunk_bytes, l);
+  }
+  bind_layer(mtp_bytes, mtp.block);
+
+  const auto trunk_path = dir / "tp_trunk.bin";
+  const auto mtp_path = dir / "tp_mtp.bin";
+  for (const auto& [p, blob] : std::array{std::pair{&trunk_path, &trunk_bytes},
+                                          std::pair{&mtp_path, &mtp_bytes}}) {
+    std::ofstream out(*p, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(blob->data()),
+              static_cast<std::streamsize>(blob->size()));
+    if (!out) {
+      throw std::runtime_error("TP upload fixture write failed");
+    }
+  }
+  const auto trunk_fd = gufo::platform::OpenReadFile(trunk_path);
+  const auto mtp_fd = gufo::platform::OpenReadFile(mtp_path);
+  struct DualFdGuard {
+    gufo::platform::PlatformFile a, b;
+    ~DualFdGuard() {
+      gufo::platform::CloseFile(a);
+      gufo::platform::CloseFile(b);
+    }
+  } fds{trunk_fd, mtp_fd};
+  const std::vector<gufo::core::GgufMappedRegion> shards{
+      {trunk_bytes.data(), trunk_bytes.size(), trunk_fd},
+      {mtp_bytes.data(), mtp_bytes.size(), mtp_fd},
+  };
+
+  std::string err0, err1;
+  const auto p0 =
+      qfn::distributed::TpPartition::Create(c.expert_ff, 0, 2, &err0);
+  const auto p1 =
+      qfn::distributed::TpPartition::Create(c.expert_ff, 1, 2, &err1);
+  if (!p0 || !p1) {
+    throw std::runtime_error("TpPartition::Create failed");
+  }
+  auto local0 = rocm::DeviceModelTestAccess::UploadShardsForTest(
+      w, &mtp, shards, 1, &err0, &*p0, nullptr);
+  auto local1 = rocm::DeviceModelTestAccess::UploadShardsForTest(
+      w, &mtp, shards, 1, &err1, &*p1, nullptr);
+  if (!local0 || !local1) {
+    Throw("local TP UploadShards", local0 ? err1 : err0);
+  }
+
+  auto pair = std::make_shared<MockBulkPair>();
+  MockBulkCommunicator comm0(0, pair), comm1(1, pair);
+  std::unique_ptr<rocm::DeviceModel> coop0, coop1;
+  std::thread t0([&] {
+    coop0 = rocm::DeviceModelTestAccess::UploadShardsForTest(
+        w, &mtp, shards, 1, &err0, &*p0, &comm0);
+  });
+  std::thread t1([&] {
+    coop1 = rocm::DeviceModelTestAccess::UploadShardsForTest(
+        w, &mtp, shards, 1, &err1, &*p1, &comm1);
+  });
+  t0.join();
+  t1.join();
+  if (!coop0 || !coop1) {
+    Throw("cooperative TP UploadShards", coop0 ? err1 : err0);
+  }
+  rocm::DeviceModelTestAccess::VerifyEqual(*local0, *coop0);
+  rocm::DeviceModelTestAccess::VerifyEqual(*local1, *coop1);
+  std::cout << "TP cooperative RDMA weight upload matches local bit-for-bit ("
+            << coop0->tp_load_info() << ")\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -707,6 +1352,8 @@ int main(int argc, char** argv) {
     }
     if (WideChecks(*exec) != 0)
       return 1;
+    CheckWeightUploadCopyColumns(temp.path());
+    CheckTpCooperativeUpload(temp.path());
     std::cout << "wide verification matches eight-row passes\n";
     return 0;
   } catch (const std::exception& e) {

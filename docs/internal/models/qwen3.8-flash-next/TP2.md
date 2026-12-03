@@ -658,3 +658,49 @@ was merged into the TP2 fork:
     MTP greedy, `57.77` MTP sampled, `113.88` C4 MTP,
     `1747.43 / 1883.97 / 2053.46` tok/s 4K/16K/32K prefill; Q8 disk restore
     `151.7 ms` (`0.767 s` wall, `16,404` cached tokens).
+
+### Streaming column extraction and cooperative RDMA weight upload
+
+Model loading on asymmetric NVMe hosts (fast SSD on rank 0 vs thermally
+throttled / aged-cell SSD on rank 1) was previously bottlenecked by rank 1
+reading full model shards at ~350–500 MB/s while rank 0 finished loading in
+~25–33 s and idled for ~110–170 s, compounded by `GatherColumns` reading 100%
+of column-split projections with temporary GPU buffers, `stager.Finish()`
+stalls, and `hipMemcpy2D`, plus `kReaders = 16` oversubscribing NVMe queues.
+
+- Added streaming CPU range packing (`WeightUpload::CopyColumns` / `CopyDual`)
+  and tuned `WeightUpload` to `kReaders = 4` in
+  `src/runtime/hip/weight_upload.{hpp,cpp}`, eliminating temporary GPU buffers
+  and `Finish()` stalls in `GatherColumns`, `CopyExpertRows`, and
+  `SplitMtpProjection`.
+- Added `Communicator::TransferBulk` (`verbs.cpp`) reusing the 48 MiB RDMA
+  windows for unequal-size host and device bulk exchanges.
+- Added adaptive cooperative weight distribution (`DeviceModel::UploadShards`,
+  logging `event=tp_weight_load` via `Model::DescribeTpLoad`): probes each
+  rank's SSD speed, delegates all reads to the fast rank when asymmetry
+  exceeds `2.5x` (double-buffered peer staging overlapped with disk I/O), or
+  splits layers 50/50 bidirectionally on symmetric SSDs.
+- Verified with synthetic bit-exact GPU unit tests (`wide_verification_test`),
+  28/28 CTests, bit-identical two-host probes (`tp_ar` `39.49 s`, `tp_mtp`
+  `39.56 s`, `tp_batched --width 4` `37.18 s`), and full `bench_tp2.py`
+  qualification:
+  - **Q8 MTP load**: `202.79 s → 47.61 s` (`4.26x` faster; `tp_weight_load`
+    `mode=rank0_reads`, `45.24 s`, `r0_probe_mbps=3214.1`,
+    `r1_probe_mbps=291.4`); **Q8 Disk Restore load**: `205.27 s → 48.61 s`
+    (`4.22x` faster, `cache_restore_ms=150.3 ms`); **Q8 AR load**: `45.57 s`.
+  - **Q4 MTP load**: `138.04 s → 35.58 s` (`3.88x` faster); **Q4 AR load**:
+    `33.9–34.2 s` (`tp_weight_load` `32.57–32.72 s`).
+  - Rank 1 NVMe peak controller temperature dropped from `97.85 °C` to
+    `61.85 °C`, with identical SHA-256 outputs across Q4 (`d7990aa3478e925d`
+    greedy, `b4bade1439b2c17f` sampled), Q8 (`011196ea49ecbc8b` greedy,
+    `03e68f232e6d1e7b` sampled), and Disk Restore (`9aefc3cdb2889b4b`), and
+    zero decode/prefill regression (Q8 AR `38.25`, MTP `72.88`, sampled
+    `57.36`, C4 MTP `116.49`, Prefill `1750/1878/2055`; Q4 AR `42.25–42.81`,
+    MTP `86.33–86.93`, sampled `60.03–60.08`, C4 MTP `126.71–131.10`, Prefill
+    `1966–1983/2113–2114/2218–2224`).
+  - On `misty`'s Kingston NVMe (`/opt`), reading aged Sep 25 data vs a fresh
+    1 GiB `O_DIRECT` copy measured `349 MB/s` vs `5,173 MB/s` (1 thread) /
+    `5,762 MB/s` (4 threads), confirming old-cell LDPC retry throttling;
+    keeping rank 1 diskless during `mode=rank0_reads` avoids the slow
+    `14.9 MB/s` (`99.85 °C`) sustained write cost of rewriting shards while
+    eliminating the load bottleneck.

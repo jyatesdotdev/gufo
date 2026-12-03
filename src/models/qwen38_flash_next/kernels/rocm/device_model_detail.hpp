@@ -42,6 +42,17 @@ struct Conversion {
 bool SplitMixersFit(const ModelWeights& w, std::uint32_t world,
                     std::string* why);
 
+enum class UploadRole {
+  kLocalOnly,
+  kReadAndStage,
+  kAllocOnly,
+};
+
+struct RecvSlice {
+  void* dst{nullptr};
+  std::size_t bytes{0};
+};
+
 /// The trunk and the optional MTP block as one traversal's output.
 struct Uploaded {
   DeviceTensor token_embd;
@@ -72,8 +83,31 @@ struct Uploader {
   flash_next::WeightSource* source{nullptr};
   /// Bytes the measuring walk requested: the whole upload.
   std::uint64_t measured{0};
+  UploadRole role{UploadRole::kLocalOnly};
+  std::uint8_t* peer_stage{nullptr};
+  std::size_t peer_offset{0};
+  std::vector<RecvSlice>* recv_slices{nullptr};
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
+
+  void* StagePeer(std::size_t size) {
+    if (size == 0) {
+      return nullptr;
+    }
+    void* p = peer_stage != nullptr ? peer_stage + peer_offset : nullptr;
+    peer_offset += size;
+    return p;
+  }
+
+  void RecordRecv(void* dst, std::size_t size) {
+    if (size == 0) {
+      return;
+    }
+    if (!Measuring() && recv_slices != nullptr) {
+      recv_slices->push_back({dst, size});
+    }
+    peer_offset += size;
+  }
 
   /// What a weight source's Upload sees of this walk.
   struct Context final : flash_next::UploadContext {
@@ -132,15 +166,19 @@ struct Uploader {
   static std::size_t SpanBytes(core::GgmlType type, std::size_t elements);
   DeviceTensor CopyExpertRows(const TensorRef& t);
   DeviceTensor CopyExpertColumns(const TensorRef& t);
-  DeviceTensor CopyRows(const TensorRef& t, std::uint32_t begin,
-                        std::uint32_t count);
-  DeviceTensor CopyColumns(const TensorRef& t, std::uint32_t begin,
-                           std::uint32_t count);
+  DeviceTensor CopySplitRows(const TensorRef& t, std::uint32_t begin,
+                             std::uint32_t peer_begin, std::uint32_t count);
+  DeviceTensor CopySplitColumns(const TensorRef& t, std::uint32_t begin,
+                                std::uint32_t peer_begin, std::uint32_t count);
   DeviceTensor GatherColumns(
       const TensorRef& t,
-      const std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges);
-  DeviceTensor GatherRows(const std::vector<Span>& spans, bool narrow);
-  DeviceTensor GatherElements(const std::vector<Span>& spans);
+      const std::vector<std::pair<std::uint32_t, std::uint32_t>>& ranges,
+      const std::vector<std::pair<std::uint32_t, std::uint32_t>>& peer_ranges =
+          {});
+  DeviceTensor GatherRows(const std::vector<Span>& spans,
+                          const std::vector<Span>& peer_spans, bool narrow);
+  DeviceTensor GatherElements(const std::vector<Span>& spans,
+                              const std::vector<Span>& peer_spans);
   void SplitLinear(const LayerWeights& l, DeviceLayer& d);
   void SplitAttention(const LayerWeights& l, DeviceLayer& d);
   bool SplitSharedExpert(const LayerWeights& l, DeviceLayer& d);
@@ -153,6 +191,11 @@ struct Uploader {
                      bool expand_q8 = false);
   DeviceMixer Mixer(const HcMixer& m);
   DeviceLayer Layer(const LayerWeights& l, const MixerHeads& heads, bool split);
+  void UploadTop(const ModelWeights& w, Uploaded& u);
+  void UploadLayer(const ModelWeights& w, std::uint32_t index,
+                   const MixerHeads& heads, bool split, Uploaded& u);
+  void UploadMtp(const ModelWeights& w, const MtpWeights& mtp,
+                 std::uint32_t trunk_shards, Uploaded& u);
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards, const MixerHeads& heads,
                  bool split);

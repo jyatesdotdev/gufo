@@ -19,6 +19,8 @@ class WeightSource;
 
 namespace gufo::models::qwen38_flash_next::rocm {
 
+class Communicator;
+
 /// One weight resident in device memory, still in its GGUF encoding, or in
 /// the encoding its weight source describes by `format_state` (Tensor).
 struct DeviceTensor {
@@ -161,14 +163,16 @@ public:
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
       std::string* error_msg = nullptr,
-      const distributed::TpPartition* partition = nullptr);
+      const distributed::TpPartition* partition = nullptr,
+      Communicator* communicator = nullptr);
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const MtpWeights* mtp,
       ext::qwen::flash_next::WeightSource& source,
       std::string* error_msg = nullptr,
-      const distributed::TpPartition* partition = nullptr);
+      const distributed::TpPartition* partition = nullptr,
+      Communicator* communicator = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -237,6 +241,10 @@ public:
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
     return max_q8_cols_;
   }
+  /// Structured summary of TP2 cooperative weight loading; empty when unused.
+  [[nodiscard]] const std::string& tp_load_info() const noexcept {
+    return tp_load_info_;
+  }
 
 private:
   friend struct DeviceModelTestAccess;  // synthetic models in GPU tests
@@ -247,7 +255,8 @@ private:
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::flash_next::WeightSource* source, std::string* error_msg,
-      const distributed::TpPartition* partition);
+      const distributed::TpPartition* partition,
+      Communicator* communicator = nullptr);
 
   Config config_;
   DeviceTensor token_embd_;
@@ -270,6 +279,7 @@ private:
   std::uint32_t tp_world_size_{1};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
+  std::string tp_load_info_;
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

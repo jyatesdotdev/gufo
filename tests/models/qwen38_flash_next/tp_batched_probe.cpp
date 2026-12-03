@@ -326,6 +326,24 @@ public:
   [[nodiscard]] bool CheckQueued(std::string* error) override {
     return inner_->CheckQueued(error);
   }
+  [[nodiscard]] std::size_t MaxPartialBytes() const noexcept override {
+    return inner_->MaxPartialBytes();
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return inner_->Describe();
+  }
+  [[nodiscard]] bool SupportsBulkTransfer() const noexcept override {
+    return inner_->SupportsBulkTransfer();
+  }
+  [[nodiscard]] bool TransferBulk(const void* send_data, std::size_t send_bytes,
+                                  bool send_is_device, void* recv_data,
+                                  std::size_t recv_bytes, bool recv_is_device,
+                                  hipStream_t stream,
+                                  std::string* error) override {
+    return inner_->TransferBulk(send_data, send_bytes, send_is_device,
+                                recv_data, recv_bytes, recv_is_device, stream,
+                                error);
+  }
 
   /// Starts a recording window. The prefill is the only window the probe opens.
   void BeginRecording() {

@@ -165,6 +165,8 @@ public:
       const noexcept {
     return options_.communicator;
   }
+  /// Structured summary of TP2 cooperative weight loading; empty when unused.
+  [[nodiscard]] std::string DescribeTpLoad() const;
   [[nodiscard]] std::string ModelName() const;
   /// Cache identity the weight source reports; empty for GGUF artifacts,
   /// whose callers hash the reader.

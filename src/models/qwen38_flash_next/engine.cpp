@@ -211,7 +211,8 @@ std::shared_ptr<Model> Model::Load(
     }
   }
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
-                                         *m->source_, error_msg, partition_ptr);
+                                         *m->source_, error_msg, partition_ptr,
+                                         options.communicator.get());
   if (!m->device_) {
     return nullptr;
   }
@@ -346,6 +347,10 @@ std::uint32_t Model::PrefillCapacity() const noexcept {
   const std::uint32_t batches =
       executor_->PrefillChunk() / executor_->max_batch();
   return std::min(batches * prefill_chunk_, options_.max_context);
+}
+
+std::string Model::DescribeTpLoad() const {
+  return device_ ? device_->tp_load_info() : std::string{};
 }
 
 std::uint32_t Model::PrefillPairLead(std::uint32_t tokens) const noexcept {

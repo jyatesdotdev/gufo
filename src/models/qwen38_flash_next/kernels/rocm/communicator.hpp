@@ -86,6 +86,31 @@ public:
   /// After the stream has drained: false with the first failure of a queued
   /// exchange.
   [[nodiscard]] virtual bool CheckQueued(std::string* error) = 0;
+
+  /// Whether this communicator implements TransferBulk for TP2 weight upload.
+  [[nodiscard]] virtual bool SupportsBulkTransfer() const noexcept {
+    return false;
+  }
+  /// Transfers unequal-size buffers between the two ranks over the RDMA link.
+  /// One rank's `send_bytes` must equal the peer's `recv_bytes` and vice versa.
+  /// Safe before BeginOperation (model load) and inside an idle operation
+  /// (when no overlapped or queued exchanges are in flight).
+  [[nodiscard]] virtual bool TransferBulk(
+      const void* send_data, std::size_t send_bytes, bool send_is_device,
+      void* recv_data, std::size_t recv_bytes, bool recv_is_device,
+      hipStream_t stream, std::string* error) {
+    (void)send_data;
+    (void)send_bytes;
+    (void)send_is_device;
+    (void)recv_data;
+    (void)recv_bytes;
+    (void)recv_is_device;
+    (void)stream;
+    if (error != nullptr) {
+      *error = "bulk transfer unsupported";
+    }
+    return false;
+  }
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
