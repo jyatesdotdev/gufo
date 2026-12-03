@@ -528,6 +528,18 @@ On both hosts, from one commit (record it and the binary hash):
    exact on both. The decode/prefill difference is a property of the shared
    kernels, not of the split; TP2 changes its direction here and tips a
    close choice.
+8. **Shared-expert fusion with routed MoE (`Option 3`, roadmap)**: skipping the
+   shared expert was measured at up to `+4.5%` AR C1 and `+9.8%` C4, because
+   doing so removes reading its weights. In TP=2, `shexp_gate` / `shexp_up` /
+   `shexp_down` are already split across ranks (`320` rows per rank, ~`2.61 MB`
+   per trunk layer), and upstream `decode_overlap_` regresses C4 by `−4%` from
+   CU/stream contention. Fusing the split shared expert as an extra active slot
+   (weight `1.0`) inside routed MoE kernels (`mul_mat_vec_moe_grouped`,
+   `mul_mat_vec_q_moe`, `RoutedF16GEMMKernel`) still reads those `2.61 MB/layer`
+   weights from DRAM, so realistic net gain is `~+1.0–2.0%` AR C1 and
+   `~+1.5–2.5%` Q8 C4 (and complex on `UD-Q4_K_XL` where shared vs routed
+   quantization types can differ). Deferred until a clean Q8 MoE pass justifies
+   touching the shared routed MoE kernels.
 ## ROCm 10.1 upstream integration
 
 The integration through upstream `eb1d52e6` (#894) uses the pinned ROCm 10.1 toolchain.
@@ -735,3 +747,27 @@ subset draft vocabulary head before selecting candidates.
   `138.9 ms` (`sha=9aefc3cdb2889b4b`); Q4 MTP sampled `60.08 → 60.21`
   (`sha256=b4bade1439b2c17f`), Q4 MTP greedy `86.30` (`sha256=d7990aa3478e925d`),
   Q4 C4 MTP `131.09`, Q4 AR `42.63`, Q4 Prefill `1982 / 2117 / 2226`.
+
+### Rejected follow-ups (December 3, 2026)
+
+- **BF16 wire compression for multi-row RDMA collectives (`Option 2`)**: tested
+  symmetric `bf16(local) + bf16(peer)` reduction for `rows >= 4` (`TwoRankAllReduce`
+  and 4-slot `TwoRankSplitReduce` via `StagePartialBf16`/`ConvertF32ToBf16`/
+  `AddPeerBf16`). While `--allreduce-bench 200` improved `rows=512` (`753.8 →
+  585.1 µs` p50 on rank 1) and fixing uncached `queued.send` reads recovered
+  `rows=8` (`60.5 → 36.2–36.5 µs` vs `35.3 µs` FP32), `bench_tp2.py all` showed
+  only `+0.4–1.1%` Q8 / `+0.7–1.7%` Q4 prefill (dual-trunk `TwoRankSplitReduce`
+  already hides most wire time), broke `AR == MTP` SHA-256 parity across
+  prompt prefill (`d7990aa3478e925d → 7946480745d7e023` Q4, `011196ea49ecbc8b →
+  fa987db32188be1a` Q8), and shifted Q4 MTP greedy `86.30 → 78.06 tok/s` (`−9.5%`,
+  `81 → 95` rounds) and Q8 C4 MTP `113.59 → 111.89` (`−1.5%`). Reverted cleanly.
+- **Splitting `Q8_0` MTP draft block attention (`Option 4`)**: inspection showed
+  `mtp.block` MoE (`ffn_*_exps`) and shared experts were already split under TP=2;
+  only its `~53 MB` attention projections were replicated. Splitting MTP attention
+  heads across ranks (`MtpAttentionFits` + `AllReduce(..., false)` after `attn_out`
+  in `MtpBody`/`MtpStepBatch`) saved only `~0.09–0.11 GiB/GPU` while adding an
+  all-reduce per draft step. On `bench_tp2.py all` (`tp_ar`/`tp_mtp` bit-identical
+  to `f5bd5ead`), Q4 MTP greedy measured `88.52`, sampled `60.91`, C4 `128.51`
+  (`−2.0%`), while Q8 regressed across MTP greedy (`73.75 → 61.88`, `−16.1%`),
+  sampled (`58.51 → 50.75`, `−13.3%`), and C4 (`113.59 → 97.64`, `−14.0%`). Reverted
+  cleanly back to `f5bd5ead`.
