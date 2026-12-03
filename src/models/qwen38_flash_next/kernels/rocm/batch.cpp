@@ -585,7 +585,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                        ? item.session
                        : nullptr,
                    error) ||
-          !Check(hipStreamSynchronize(stream_), error)) {
+          !Drain("MTP head", error)) {
         return false;
       }
       if (item.output.token != nullptr) {
@@ -624,9 +624,27 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   const std::size_t kSmall = prefix + speculative::kDraftVocabExtraRows;
   std::array<std::uint32_t, kBatchSessions> slot{};
   std::uint32_t subset_rows = 0;
-  for (std::uint32_t i = 0; i < n; ++i)
+  bool any_confidence = false;
+  for (std::uint32_t i = 0; i < n; ++i) {
     subset_rows +=
         UseDraftSubset(*items[i].session, items[i].output.draft_subset);
+    any_confidence |= items[i].output.confidence != nullptr;
+  }
+  const std::uint32_t width = config().hidden_size;
+  const bool split_subset_ok =
+      subset_rows == 0 ||
+      (prefix_head.format_state == nullptr && prefix > 0 && prefix % 2 == 0 &&
+       ((prefix_head.type == core::GgmlType::kQ8_0 &&
+         prefix_head.cols % 32 == 0) ||
+        (prefix_head.type == core::GgmlType::kQ4_K &&
+         prefix_head.cols % 256 == 0)));
+  if (model_->tp_world_size() == 2 && options_.all_reduce && !any_confidence &&
+      full_head.format_state == nullptr &&
+      full_head.type == core::GgmlType::kQ8_0 && full_head.cols % 32 == 0 &&
+      full_head.rows % 2 == 0 && split_subset_ok &&
+      std::size_t{4} * kMtpCandidates * n <= width) {
+    return SplitMtpHeads(items, error);
+  }
   // The prefix projection lands in the buffer's tail, then moves to its rows.
   if (subset_rows != 0 &&
       subset_rows * (kSmall + prefix) + (n - subset_rows) * vocab >

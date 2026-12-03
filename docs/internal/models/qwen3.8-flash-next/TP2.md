@@ -704,3 +704,34 @@ stalls, and `hipMemcpy2D`, plus `kReaders = 16` oversubscribing NVMe queues.
     keeping rank 1 diskless during `mode=rank0_reads` avoids the slow
     `14.9 MB/s` (`99.85 °C`) sustained write cost of rewriting shards while
     eliminating the load bottleneck.
+
+### Split sampled and batched MTP draft heads
+
+When drafting with `candidates` (sampled requests) or across concurrent MTP
+sessions (`MtpHeads`), both ranks previously projected the replicated full or
+subset draft vocabulary head before selecting candidates.
+
+- Added `Executor::SplitDefaultMtpHead` (`executor.cpp`, `executor_tp.cpp`) for
+  single-request sampled drafting when returning `candidates` without
+  `confidence`: each rank scores half of `draft_output()` / `output()` (with
+  rank 0 also scoring `DraftTable`), runs `MtpTopCandidates`, remaps rank 0's
+  draft-table rows, and merges both ranks' top-64 candidates across one
+  `AllReduce(exchange, 1)` (`SplitMtpCandidatesPack` /
+  `SplitMtpCandidatesMerge` in `kernels_tp.hip.cpp`).
+- Added `Executor::SplitMtpHeads` (`batch.cpp`, `executor_tp.cpp`) for batched
+  drafting across greedy, sampled, and mixed subset/full batches (`!any_confidence`),
+  exchanging either packed argmax pairs (`SplitArgmaxBatchPart` /
+  `SplitArgmaxBatchFinishIds`) or per-member top-64 candidates in one collective.
+- Deferred verification `TwoRankGatherHalves` was evaluated separately and not
+  retained: because `Rollback` downloads the accepted frontier row's full logits
+  to `logits_` every speculative round, deferring the gather added per-round
+  serial collectives and stream syncs (`Q8 C4 MTP` `−2.3%`).
+- Verified with `mtp_ops_test` (`CheckSplitArgmaxBatch`, `CheckSplitMtpCandidates`),
+  all 8 CI gates, bit-identical two-host probes (`tp_ar`, `tp_mtp`,
+  `tp_batched --width 4`), and `bench_tp2.py all` against `0c964fe8`:
+  Q8 MTP sampled `57.36 → 58.51 tok/s` (`+2.0%`, `sha256=03e68f232e6d1e7b`),
+  Q8 MTP greedy `72.88 → 73.75` (`sha256=011196ea49ecbc8b`), Q8 AR `38.39`,
+  Q8 C4 MTP `113.59`, Q8 Prefill `1751 / 1886 / 2058`, Q8 Disk Restore `48.11 s` /
+  `138.9 ms` (`sha=9aefc3cdb2889b4b`); Q4 MTP sampled `60.08 → 60.21`
+  (`sha256=b4bade1439b2c17f`), Q4 MTP greedy `86.30` (`sha256=d7990aa3478e925d`),
+  Q4 C4 MTP `131.09`, Q4 AR `42.63`, Q4 Prefill `1982 / 2117 / 2226`.

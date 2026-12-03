@@ -854,6 +854,20 @@ void SplitArgmaxPart(const float* logits, ArgmaxCandidate* scratch,
 void SplitArgmaxFinish(const float* exchange, std::int32_t* out,
                        hipStream_t stream);
 
+/// One rank's part of `rows` split vocabularies (`stride` apart) for batched
+/// greedy verification or batched MTP heads. Writes `(value, index)` floats
+/// into `(part * total_rows + row_offset + r) * 2` of `exchange`.
+void SplitArgmaxBatchPart(
+    const float* logits, std::uint32_t stride, ArgmaxCandidate* scratch,
+    float* exchange, std::uint32_t width, std::uint32_t rows,
+    std::uint32_t row_offset, std::uint32_t total_rows, std::uint32_t count,
+    std::uint32_t first, std::uint32_t part, bool zero_exchange,
+    hipStream_t stream, const std::int32_t* remap_table = nullptr,
+    std::uint32_t remap_threshold = 0, std::uint32_t remap_count = 0);
+/// Resolves `rows` exchanged argmax pairs into `std::int32_t` token IDs.
+void SplitArgmaxBatchFinishIds(const float* exchange, std::int32_t* out,
+                               std::uint32_t rows, hipStream_t stream);
+
 /// Gather selected IDs and their original logits from independent rows.
 /// The caller checks finite values only for the verification prefix it visits.
 // Sorted sparse histories, one per verification row. Penalty arithmetic is
@@ -941,6 +955,21 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+
+/// Packs one rank's top `local_count` (<= `slot_width`, typically
+/// kMtpCandidates) candidate (score, global_id) pairs for `row` into
+/// `(part * total_rows + row) * 2 * slot_width` of `exchange`.
+void SplitMtpCandidatesPack(const std::uint32_t* ids, const float* scores,
+                            float* exchange, std::uint32_t width,
+                            std::uint32_t row, std::uint32_t total_rows,
+                            std::uint32_t local_count, std::uint32_t slot_width,
+                            std::uint32_t first, std::uint32_t part,
+                            bool zero_exchange, hipStream_t stream);
+/// Merges rank 0 and rank 1 candidates for `row` into top `out_count` entries.
+void SplitMtpCandidatesMerge(const float* exchange, std::uint32_t* out_ids,
+                             float* out_scores, std::uint32_t row,
+                             std::uint32_t total_rows, std::uint32_t slot_width,
+                             std::uint32_t out_count, hipStream_t stream);
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
 

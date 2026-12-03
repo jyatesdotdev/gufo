@@ -4301,6 +4301,20 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                        hipMemcpyDeviceToHost, stream_),
         "draft token download", error_msg);
   }
+  const DeviceTensor& active_head =
+      draft != nullptr ? model_->draft_output() : output;
+  const std::uint32_t active_half = active_head.rows / 2;
+  const std::uint32_t extra =
+      draft != nullptr ? speculative::kDraftVocabExtraRows : 0;
+  if (!token && candidates && !confidence && model_->tp_world_size() == 2 &&
+      options_.all_reduce && active_half > 0 && active_head.rows % 2 == 0 &&
+      active_head.format_state == nullptr &&
+      ((active_head.type == GgmlType::kQ8_0 && active_head.cols % 32 == 0) ||
+       (active_head.type == GgmlType::kQ4_K && active_head.cols % 256 == 0)) &&
+      std::size_t{4} * kMtpCandidates <= width &&
+      std::size_t{active_half} + extra + width <= output.rows) {
+    return SplitDefaultMtpHead(draft, error_msg);
+  }
   if (!(draft != nullptr ? DraftLogits(*draft, s_.mixed, s_.logits,
                                        token && !candidates, error_msg)
                          : Dense(output, s_.mixed, s_.logits, 1, error_msg))) {

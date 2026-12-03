@@ -1011,6 +1011,11 @@ private:
   /// splitting vocabulary rows across TP=2 ranks when gather_halves is set.
   bool ScoreOutput(const float* x, float* dst, std::uint32_t rows, bool batch,
                    std::string* error_msg) const;
+  /// TP=2 split draft head for sampled requests (`DefaultMtpHead`).
+  bool SplitDefaultMtpHead(const Session* draft, std::string* error_msg) const;
+  /// TP=2 split batched draft heads for `MtpHeads`.
+  bool SplitMtpHeads(std::span<const MtpHeadItem> items,
+                     std::string* error) const;
   /// The layer's final combine; returns whether it also normed the residual
   /// for the next mixer.
   bool LayerBack(std::uint32_t il, std::uint32_t n_tokens) const;

@@ -916,6 +916,189 @@ void CheckQ4KSketch() {
             << " candidates per input)\n";
 }
 
+void CheckSplitArgmaxBatch(std::uint32_t vocab, std::uint32_t rows) {
+  constexpr std::uint32_t width = 2560;
+  const std::uint32_t half = vocab / 2;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto device_logits = Allocate<float>(std::size_t{rows} * vocab);
+  auto packed_logits = Allocate<float>(std::size_t{rows} * half);
+  auto scratch = Allocate<q::ArgmaxCandidate>(rows * q::kArgmaxParts);
+  auto exchange = Allocate<float>(width);
+  auto out_ids = Allocate<std::int32_t>(rows);
+  std::vector<float> flat(std::size_t{rows} * vocab);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    float* row = flat.data() + std::size_t{r} * vocab;
+    for (std::uint32_t i = 0; i < vocab; ++i)
+      row[i] = -static_cast<float>((i * 7919U + r * 97U) % 65521U);
+    if (r % 4 == 0)
+      row[half - 1] = row[half] = 25.0F;
+    if (r % 4 == 1)
+      row[vocab - 1] = 30.0F;
+    if (r % 4 == 2) {
+      row[0] = nan;
+      row[half] = inf;
+    }
+    if (r % 4 == 3) {
+      for (std::uint32_t i = 0; i < vocab; ++i)
+        row[i] = i % 2 ? 0.0F : -0.0F;
+    }
+  }
+  CheckHip(hipMemcpy(device_logits.get(), flat.data(),
+                     flat.size() * sizeof(float), hipMemcpyHostToDevice),
+           "upload batched logits");
+  std::vector<float> sum(width, 0.0F);
+  for (std::uint32_t part = 0; part < 2; ++part) {
+    std::vector<float> half_host(std::size_t{rows} * half);
+    for (std::uint32_t r = 0; r < rows; ++r)
+      std::copy_n(flat.data() + std::size_t{r} * vocab + part * half, half,
+                  half_host.data() + std::size_t{r} * half);
+    CheckHip(hipMemcpy(packed_logits.get(), half_host.data(),
+                       half_host.size() * sizeof(float), hipMemcpyHostToDevice),
+             "upload packed half");
+    std::vector<float> rank_buf(width, 999.0F);
+    CheckHip(hipMemcpy(exchange.get(), rank_buf.data(), width * sizeof(float),
+                       hipMemcpyHostToDevice),
+             "poison batch argmax exchange");
+    q::SplitArgmaxBatchPart(packed_logits.get(), half, scratch.get(),
+                            exchange.get(), width, rows, 0, rows, half,
+                            part * half, part, true, nullptr);
+    CheckHip(hipMemcpy(rank_buf.data(), exchange.get(), width * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "download batch argmax exchange");
+    for (std::uint32_t i = 0; i < width; ++i)
+      sum[i] += rank_buf[i];
+  }
+  CheckHip(hipMemcpy(exchange.get(), sum.data(), width * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "upload batch argmax sum");
+  q::SplitArgmaxBatchFinishIds(exchange.get(), out_ids.get(), rows, nullptr);
+  std::vector<std::int32_t> got_ids(rows);
+  CheckHip(hipMemcpy(got_ids.data(), out_ids.get(), rows * sizeof(got_ids[0]),
+                     hipMemcpyDeviceToHost),
+           "download batch argmax ids");
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const float* row = flat.data() + std::size_t{r} * vocab;
+    const auto exp_idx =
+        static_cast<std::int32_t>(std::max_element(row, row + vocab) - row);
+    if (got_ids[r] != exp_idx)
+      throw std::runtime_error("split batch argmax mismatch row=" +
+                               std::to_string(r));
+  }
+  // Test remap_table on slot 0 of 2 rows.
+  std::vector<std::int32_t> remap{-1, static_cast<std::int32_t>(vocab + 7),
+                                  static_cast<std::int32_t>(vocab + 9)};
+  auto dev_remap = Allocate<std::int32_t>(remap.size());
+  CheckHip(hipMemcpy(dev_remap.get(), remap.data(), remap.size() * 4,
+                     hipMemcpyHostToDevice),
+           "upload remap table");
+  std::vector<float> sub_logits{1.0F, 50.0F, 20.0F, 10.0F};
+  CheckHip(hipMemcpy(packed_logits.get(), sub_logits.data(), 4 * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "upload sub logits");
+  q::MaskDraftLogits(packed_logits.get() + 1, dev_remap.get(), 3, nullptr);
+  q::SplitArgmaxBatchPart(packed_logits.get(), 4, scratch.get(), exchange.get(),
+                          width, 1, 0, 2, 4, 0, 0, true, nullptr,
+                          dev_remap.get(), 1, 3);
+  std::vector<float> remap_ex(width);
+  CheckHip(hipMemcpy(remap_ex.data(), exchange.get(), width * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "download remap exchange");
+  if (remap_ex[0] != 20.0F || static_cast<std::int32_t>(remap_ex[1]) !=
+                                  static_cast<std::int32_t>(vocab + 7))
+    throw std::runtime_error("split batch argmax remap mismatch");
+  std::cout << "split batch argmax vocab=" << vocab << " rows=" << rows
+            << ": passed\n";
+}
+
+void CheckSplitMtpCandidates(std::uint32_t vocab, std::uint32_t rows) {
+  constexpr auto kCandidates = gufo::models::qwen38_flash_next::kMtpCandidates;
+  constexpr std::uint32_t width = 2560;
+  const std::uint32_t half = vocab / 2;
+  const auto out_count = std::min<std::uint32_t>(vocab, kCandidates);
+  const auto local_count = std::min<std::uint32_t>(half, kCandidates);
+  const auto ws = q::MtpCandidateWorkspaceSize(half);
+  auto dev_ids = Allocate<std::uint32_t>(ws);
+  auto dev_scratch = Allocate<std::uint32_t>(ws);
+  auto dev_scores = Allocate<float>(kCandidates);
+  auto dev_half = Allocate<float>(half);
+  auto out_ids = Allocate<std::uint32_t>(kCandidates);
+  auto out_scores = Allocate<float>(kCandidates);
+  auto exchange = Allocate<float>(width);
+  std::vector<float> full(std::size_t{rows} * vocab);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    float* row = full.data() + std::size_t{r} * vocab;
+    for (std::uint32_t i = 0; i < vocab; ++i)
+      row[i] = r % 3 == 1   ? (i % 2 ? 0.0F : -0.0F)
+               : r % 3 == 2 ? nan
+                            : static_cast<float>((i * 7919U + r * 43U) % 257U);
+    if (r % 3 == 0 && half >= 2) {
+      row[half - 1] = row[half] = 500.0F;
+      row[0] = std::numeric_limits<float>::infinity();
+      row[vocab - 1] = nan;
+    }
+  }
+  std::vector<float> sum(width, 0.0F);
+  for (std::uint32_t part = 0; part < 2; ++part) {
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      CheckHip(hipMemcpy(dev_half.get(),
+                         full.data() + std::size_t{r} * vocab + part * half,
+                         half * sizeof(float), hipMemcpyHostToDevice),
+               "upload split candidates half");
+      q::MtpTopCandidates(dev_half.get(), dev_ids.get(), dev_scratch.get(),
+                          dev_scores.get(), half, nullptr);
+      q::SplitMtpCandidatesPack(dev_ids.get(), dev_scores.get(), exchange.get(),
+                                width, r, rows, local_count, kCandidates,
+                                part * half, part, r == 0, nullptr);
+    }
+    std::vector<float> rank_buf(width);
+    CheckHip(hipMemcpy(rank_buf.data(), exchange.get(), width * sizeof(float),
+                       hipMemcpyDeviceToHost),
+             "download packed candidates");
+    for (std::uint32_t i = 0; i < width; ++i)
+      sum[i] += rank_buf[i];
+  }
+  CheckHip(hipMemcpy(exchange.get(), sum.data(), width * sizeof(float),
+                     hipMemcpyHostToDevice),
+           "upload packed candidate sum");
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    q::SplitMtpCandidatesMerge(exchange.get(), out_ids.get(), out_scores.get(),
+                               r, rows, kCandidates, out_count, nullptr);
+    std::vector<std::uint32_t> got_ids(out_count);
+    std::vector<float> got_scores(out_count);
+    CheckHip(hipMemcpy(got_ids.data(), out_ids.get(), out_count * 4,
+                       hipMemcpyDeviceToHost),
+             "download merged ids");
+    CheckHip(hipMemcpy(got_scores.data(), out_scores.get(), out_count * 4,
+                       hipMemcpyDeviceToHost),
+             "download merged scores");
+    const float* row = full.data() + std::size_t{r} * vocab;
+    const auto score = [&](std::uint32_t id) {
+      return std::isfinite(row[id]) ? row[id]
+                                    : -std::numeric_limits<float>::infinity();
+    };
+    std::vector<std::uint32_t> exp(vocab);
+    std::iota(exp.begin(), exp.end(), 0);
+    std::sort(exp.begin(), exp.end(), [&](auto a, auto b) {
+      return score(a) == score(b) ? a < b : score(a) > score(b);
+    });
+    for (std::uint32_t i = 0; i < out_count; ++i) {
+      const float exp_s = score(exp[i]);
+      const bool score_ok =
+          exp_s == 0.0F ? (got_scores[i] == 0.0F && !std::isnan(got_scores[i]))
+                        : std::bit_cast<std::uint32_t>(got_scores[i]) ==
+                              std::bit_cast<std::uint32_t>(exp_s);
+      if (got_ids[i] != exp[i] || !score_ok)
+        throw std::runtime_error(
+            "split MTP candidate mismatch row=" + std::to_string(r) +
+            " rank=" + std::to_string(i));
+    }
+  }
+  std::cout << "split MTP candidates vocab=" << vocab << " rows=" << rows
+            << ": passed\n";
+}
+
 int main() {
   try {
     CheckQ4KDraftHead();
@@ -935,6 +1118,12 @@ int main() {
          {1, 63, 64, 65, 255, 256, 257, 1024, 1025, 16385, 248320}) {
       CheckCandidates(vocab);
     }
+    CheckSplitArgmaxBatch(256, 1);
+    CheckSplitArgmaxBatch(248320, 4);
+    CheckSplitArgmaxBatch(248320, 7);
+    CheckSplitMtpCandidates(128, 1);
+    CheckSplitMtpCandidates(2048, 5);
+    CheckSplitMtpCandidates(248320, 8);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
