@@ -1186,11 +1186,13 @@ private:
       }
       index = *chosen;
     } else if (roce) {
+      // An explicit --tp-gid-index is the operator's choice: accept any GID
+      // but RoCE v1. strix_nhi's native GID is IB-typed on an Ethernet port.
       distributed::RdmaGidEntry entry;
       if (!GidEntry(index, &entry) ||
-          entry.type != distributed::RdmaGidType::kRoceV2) {
+          entry.type == distributed::RdmaGidType::kRoceV1) {
         SetError(error, "GID " + std::to_string(index) +
-                            " is not a RoCE v2 GID of the RDMA port");
+                            " is missing or a RoCE v1 GID of the RDMA port");
         return false;
       }
     }
